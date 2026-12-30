@@ -94,6 +94,8 @@ SmartTags is a Revit add-in that assists with intelligent tag placement and conf
   - Static state that is not explicitly reset
   - AppDomain-level assumptions
 - Startup, command registration, and UI initialization must remain compatible with App Loader behavior.
+- Revit runs the ribbon command of the first assembly it loaded under a name. Debug builds therefore get an assembly name of their own (`SmartTags_<time>`, see `SmartTags.csproj`); the file stays `SmartTags.dll`.
+- Do not write the assembly name `SmartTags` into resource URIs. Use relative sources in XAML and the running assembly's name in code.
 
 ---
 

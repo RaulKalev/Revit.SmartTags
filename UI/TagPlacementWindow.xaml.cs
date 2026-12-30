@@ -1132,9 +1132,10 @@ namespace SmartTags.UI
         {
             try
             {
-                var themeUri = new Uri(_isDarkMode
-                    ? "pack://application:,,,/SmartTags;component/UI/Themes/DarkTheme.xaml"
-                    : "pack://application:,,,/SmartTags;component/UI/Themes/LightTheme.xaml", UriKind.Absolute);
+                // From this very build: every Debug build has its own assembly name (see SmartTags.csproj)
+                var assemblyName = typeof(TagPlacementWindow).Assembly.GetName().Name;
+                var themeFile = _isDarkMode ? "DarkTheme.xaml" : "LightTheme.xaml";
+                var themeUri = new Uri($"/{assemblyName};component/UI/Themes/{themeFile}", UriKind.Relative);
 
                 var newDict = new ResourceDictionary { Source = themeUri };
 
@@ -3146,12 +3147,47 @@ namespace SmartTags.UI
                 var current = BuildPresetSettings();
                 return stored.Properties()
                     .Where(property => !property.Name.EndsWith("TagTypeId", StringComparison.Ordinal))
+                    .Where(property => !IsMissingTagType(property))
                     .Any(property => !JToken.DeepEquals(property.Value, current[property.Name]));
             }
             catch (Exception)
             {
                 return false;
             }
+        }
+
+        /// <summary>
+        /// True when the stored value names a tag type the open project does not have and the user did not pick another one.
+        /// That is not a change by the user, and saving it would overwrite the preset.
+        /// </summary>
+        private bool IsMissingTagType(JProperty property)
+        {
+            var isMainType = property.Name == "TagTypeName" || property.Name == "DetailLineItemTypeName";
+            if (!isMainType && !property.Name.EndsWith("TagTypeName", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            var name = property.Value.ToString();
+            if (name.Length == 0 || TagTypes.Concat(_tagTypesByCategory.Values.SelectMany(types => types)).Any(type => type.DisplayName == name))
+            {
+                return false;
+            }
+
+            // The window itself leaves the main type empty, or selects the first one when it opens
+            return !isMainType || TagTypeComboBox.SelectedItem == null || Equals(TagTypeComboBox.SelectedItem, TagTypes.FirstOrDefault());
+        }
+
+        /// <summary>A preset from another project can name a tag type this one does not have. The user has to pick one then.</summary>
+        private void ClearMissingPresetTagType(string tagTypeName)
+        {
+            if (TagTypes.Any(type => type.DisplayName == tagTypeName))
+            {
+                return;
+            }
+
+            TagTypeComboBox.SelectedIndex = -1;
+            ShowNotice($"The preset's tag type \"{tagTypeName}\" is not in this project. Choose a tag type from the list.", NoticeKind.Warning);
         }
 
         private void LoadPreset(string presetName)
@@ -3224,6 +3260,8 @@ namespace SmartTags.UI
                                         break;
                                     }
                                 }
+
+                                ClearMissingPresetTagType(tagTypeName);
                             }
 
                             // Direction tag types chosen by hand override the keyword match

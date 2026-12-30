@@ -29,8 +29,8 @@
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
                 <!--  The palette is swapped at runtime by LoadTheme(); styles use DynamicResource  -->
-                <ResourceDictionary Source="pack://application:,,,/SmartTags;component/UI/Themes/DarkTheme.xaml" />
-                <ResourceDictionary Source="pack://application:,,,/SmartTags;component/UI/Themes/SmartTagsStyles.xaml" />
+                <ResourceDictionary Source="Themes/DarkTheme.xaml" />
+                <ResourceDictionary Source="Themes/SmartTagsStyles.xaml" />
             </ResourceDictionary.MergedDictionaries>
 
             <!--  Preset actions that need a chosen preset (delete, export)  -->
@@ -638,7 +638,8 @@
                             Margin="0,0,0,12"
                             Content="Detect element rotation"
                             IsChecked="False"
-                            Style="{StaticResource Input.Check}" />
+                            Style="{StaticResource Input.Check}"
+                            ToolTip="Turn the placement direction with each element. With the Model orientation the tag turns too; Horizontal and Vertical tags stay as they are." />
 
                         <!--  Anchor: nine points on the tag outline  -->
                         <TextBlock
@@ -846,7 +847,7 @@
                             Width="120"
                             Margin="0,0,0,8"
                             HorizontalAlignment="Left"
-                            ToolTip="Distance from the element when the leader length is 0. Large elements get more, so that the tag stays outside them.">
+                            ToolTip="Smallest distance from the anchor to the tag when the leader length is 0. With a small value the tag goes right next to the element.">
                             <TextBox
                                 x:Name="MinimumOffsetTextBox"
                                 AutomationProperties.Name="Minimum offset in millimetres"

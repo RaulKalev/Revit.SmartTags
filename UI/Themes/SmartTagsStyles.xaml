@@ -12,7 +12,7 @@
     -->
 
     <ResourceDictionary.MergedDictionaries>
-        <ResourceDictionary Source="pack://application:,,,/SmartTags;component/UI/Themes/Tokens.xaml" />
+        <ResourceDictionary Source="Tokens.xaml" />
     </ResourceDictionary.MergedDictionaries>
 
     <BooleanToVisibilityConverter x:Key="BoolToVis" />
