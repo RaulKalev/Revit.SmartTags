@@ -49,6 +49,8 @@ namespace SmartTags.ExternalEvents
 
             var tagTypeId = Settings.ResolveTagType();
             var tagSymbol = doc.GetElement(tagTypeId) as FamilySymbol;
+            TagFrameService.Load(doc, view, tagTypeId, Settings.EnableCollisionDetection);
+
             var transactionName = TargetKeys != null ? "SmartTags: Tag Selected" : "SmartTags: Tag All";
             using (var t = new Transaction(doc, transactionName))
             {

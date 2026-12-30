@@ -60,6 +60,7 @@ namespace SmartTags.ExternalEvents
             }
 
             result.TotalTagsFound = tags.Count;
+            TagFrameService.Load(doc, view, AdjustmentService.Settings.ResolveTagType(), true);
             Adjust(uiDoc, view, TagAdjustmentService.InPlacementOrder(tags), result);
         }
 

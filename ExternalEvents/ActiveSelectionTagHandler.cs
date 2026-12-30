@@ -66,6 +66,7 @@ namespace SmartTags.ExternalEvents
 
             var tagTypeId = Settings.ResolveTagType();
             var tagSymbol = doc.GetElement(tagTypeId) as FamilySymbol;
+            TagFrameService.Load(doc, view, tagTypeId, Settings.EnableCollisionDetection);
 
             using (var transaction = new Transaction(doc, "SmartTags: Active Selection"))
             {

@@ -19,6 +19,9 @@ namespace SmartTags.Commands
         {
             try
             {
+                // Tag families may have been edited since the last time
+                Services.TagFrameService.Clear();
+
                 // If window already exists, just surface it
                 if (_window != null && _window.IsLoaded)
                 {

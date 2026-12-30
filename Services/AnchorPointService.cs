@@ -30,8 +30,8 @@ namespace SmartTags.Services
                 return false;
             }
 
-            // Get element bounding box in view
-            var bbox = target.GetBoundingBox(view);
+            // Get the box around the element as drawn in the view
+            var bbox = target.GetVisibleBox(view);
             if (bbox != null)
             {
                 anchor = CalculateAnchorFromBoundingBox(bbox, view, anchorType);

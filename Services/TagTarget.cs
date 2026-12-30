@@ -11,6 +11,8 @@ namespace SmartTags.Services
     public sealed class TagTarget
     {
         private readonly Transform _linkTransform;
+        private BoundingBoxXYZ _visibleBox;
+        private ElementId _visibleBoxViewId;
 
         private TagTarget(Element element, RevitLinkInstance link)
         {
@@ -156,6 +158,21 @@ namespace SmartTags.Services
                 Min = new XYZ(corners.Min(c => c.X), corners.Min(c => c.Y), corners.Min(c => c.Z)),
                 Max = new XYZ(corners.Max(c => c.X), corners.Max(c => c.Y), corners.Max(c => c.Z))
             };
+        }
+
+        /// <summary>
+        /// The box around what the view really draws of the element. Linked elements and elements that cannot be measured
+        /// give their bounding box.
+        /// </summary>
+        public BoundingBoxXYZ GetVisibleBox(View view)
+        {
+            if (_visibleBoxViewId != view.Id)
+            {
+                _visibleBox = (IsLinked ? null : VisibleGeometryService.GetBoundingBox(Element, view)) ?? GetBoundingBox(view);
+                _visibleBoxViewId = view.Id;
+            }
+
+            return _visibleBox;
         }
 
         public static IEnumerable<XYZ> GetCorners(BoundingBoxXYZ box)

@@ -8,10 +8,10 @@ SmartTags is a Revit add-in that replaces the default tag placement workflow wit
 - **Compact, Apple-style UI**: Shares the Sentinel design system (system type scale, dark and light appearance, collapsible section cards, native Windows frame). The Placement card groups direction (segmented control), leader, orientation and a 9-point anchor picker
 - **Active Selection Mode**: Click-to-tag workflow with duplicate detection and category filtering. A click that gives no tag, or not the expected one, says why in the feedback line
 - **Linked Models**: With `Include elements from links` on, Tag all, Tag selected and Active Selection also tag elements in loaded Revit links
-- **Direction-Based Tag Types**: Automatically select different tag types based on placement direction (Left/Right/Up/Down). `Check` finds them by a direction word in the type name, in English (`Left`, `Right`, `Up`, `Down`) or Estonian (such as `Vasakul`, `Paremal`, `Üleval`, `All`). Only whole words count, so `Group` is not an `Up` type. Variants of the chosen tag type come first, then other types of its family; the keyword narrows the rest
+- **Direction-Based Tag Types**: Automatically select different tag types based on placement direction (Left/Right/Up/Down). `Check` finds them by a direction word in the type name, in English (`Left`, `Right`, `Up`, `Down`) or Estonian (such as `Vasakul`, `Paremal`, `Üleval`, `All`). Only whole words count, so `Group` is not an `Up` type. Variants of the chosen tag type come first, then other types of its family. Types of other families only count when the chosen family has none and they contain the keyword
 - **Anchor Point Selection**: Choose from 9 anchor positions (corners, edges, center) for precise tag placement
 - **Leader Controls**: Configure leader usage, length (with mm suffix), type (Attached/Free end)
-- **Orientation & Rotation**: Set tag orientation (Horizontal, Vertical or Model) and rotation angle (with ° suffix), with optional element rotation detection
+- **Orientation & Rotation**: Set tag orientation (Horizontal, Vertical or Model) and rotation angle (with ° suffix), with optional element rotation detection: the placement direction then turns with each element, so that for example every tag is in front of its device. `Horizontal` and `Vertical` tags stay as they are, `Model` tags turn with the element
 - **Presets**: Save the current settings under a name (`+`), delete the selected preset (`−`, asks first), export it to a JSON file, or load a preset from a JSON file (a preset with the same name can be replaced). Delete and export are available once a preset is selected. When the window opens, the last session's settings are restored and the preset they came from is shown but not re-applied. Switching to another preset or closing the window while the settings differ from the shown preset asks whether to save the changes to it first (Save / Don't save / Cancel; Don't save on close restores the preset's values for next time), and saving under an existing name asks before replacing it
 - **User Preferences**: Persistent settings including window position, theme, card expansion states, and all placement parameters
 - **Batch Operations**: Tag all elements or selected elements with the same settings. With `Skip tagged` on, elements that already have a tag of the chosen category in the view are left out (Tag all, Tag selected and Active Selection). The result also counts the elements that could not be tagged and gives the first reason
@@ -20,11 +20,11 @@ SmartTags is a Revit add-in that replaces the default tag placement workflow wit
   - `Normalize view` does the same for every SmartTags tag in the view, including tags moved by hand, but only switches the tag type between the direction variants of the chosen type
   - Tags that are already right are left alone, and moved tags stay clear of each other
 - **Collision Detection**: Intelligent collision avoidance system with spatial indexing:
-  - Uses the real size of each tag, measured in the view
+  - Uses the size of tags and elements as drawn in the view. Invisible parts of a family do not count, such as symbols and tag frames of its other types
   - Avoids other tags, walls, doors, furniture, equipment and devices (fire alarm, data, security, lighting and others), also in loaded links. Floors, roofs and ceilings do not count
   - Works in every Revit language
   - Configurable gap buffer (default 1mm) between tags and obstacles
-  - Keeps the chosen side when moving a little further out is enough, else takes the closest free position
+  - Keeps the chosen side when moving a little further out is enough, else takes the opposite side, then the other two sides, then the closest free position around the element
   - When nothing is free, takes the position that covers the least and says so in the result
   - Works with all tagging workflows (batch, selection, active selection, retag)
 - **Subtle Motion**: Sections reveal with a short fade-and-settle and the window resizes to fit; motion falls back to fades when Windows animation effects are off
@@ -50,18 +50,19 @@ The add-in should also work with newer Revit versions as long as the API remains
 5. Configure collision detection settings in the "Collision avoidance" section:
    - Enable/disable collision avoidance
    - Set gap buffer between tags and obstacles (default: 1mm)
-   - Configure the minimum offset: the distance from the element when the leader length is 0 (default: 300mm). Large elements get more, so that the tag stays outside them
+   - Configure the minimum offset: the smallest distance from the anchor point to the tag when the leader length is 0 (default: 300mm). With a small value the tag goes right next to the element, 0.6 mm from it on paper
 6. Use the `Tag all`/`Tag selected` buttons (or `Select` for Active Selection) to place tags according to your saved settings
 
 ## How Collision Detection Works
 
 Tag all, Tag selected, Active Selection and Retag place every tag in the same way:
 
-1. **Measure**: The tag gets its type and rotation, and its real size is measured without the leader
-2. **Check**: The intended position is kept when it is free
-3. **Move out**: If only the tagged element is in the way, the tag moves further out on the chosen side
-4. **Search**: Otherwise the closest free position around the element is used, or the one that covers the least when none is free
-5. **Track**: The place of each tag is remembered, so that the next tags stay clear of it
+1. **Measure**: The tag gets its type and rotation, and its size is measured without the leader. For a tag in a frame the frame counts: SmartTags opens the tag family in the background once to read it
+2. **Place**: The tag goes to the chosen side, as far out as the leader length says or, without a leader length, right next to the element
+3. **Check**: This position is kept when it is free
+4. **Move out**: If only the tagged element is in the way, the tag moves further out on the chosen side
+5. **Search**: Otherwise the opposite side and then the other two sides are tried, then the closest free position around the element. When none is free, the one that covers the least is used
+6. **Track**: The place of each tag is remembered, so that the next tags stay clear of it
 
 Something that surrounds the element over the whole search range, such as a coverage circle, is ignored because no position avoids it. A diagonal wall only blocks the strip it stands on.
 

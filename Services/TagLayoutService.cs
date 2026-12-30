@@ -9,6 +9,9 @@ namespace SmartTags.Services
     /// </summary>
     public static class TagLayoutService
     {
+        /// <summary>Room between an element and its tag on paper when the leader length does not set the distance.</summary>
+        private const double ClearanceOnPaperMillimeters = 0.6;
+
         /// <summary>Tags an element. Returns null, and leaves nothing behind, when that fails.</summary>
         public static TagLayoutResult PlaceNew(
             Document doc,
@@ -72,26 +75,26 @@ namespace SmartTags.Services
                 target,
                 settings.Angle);
 
-            // Calculate safe minimum distance based on element size
-            var elementBounds = target.GetBoundingBox(view);
-            var elementRadius = elementBounds != null
-                ? (elementBounds.Max - elementBounds.Min).GetLength() / 2.0
-                : 0.5; // Default 0.5 feet if no bounds
-            var safeMinimumOffset = Math.Max(elementRadius + 0.5, settings.MinimumOffsetMillimeters / 304.8);
-
-            // The leader length sets the distance even when the leader line is off; without a length the tag keeps the
-            // safe minimum distance
-            var leaderLength = Math.Max(0, settings.AttachedLength + settings.FreeLength) * Math.Max(1, view.Scale);
+            // The leader length sets the distance even when the leader line is off. Without a length the tag goes right next
+            // to the element, which needs the size of the tag and is done in Apply.
+            var scale = Math.Max(1, view.Scale);
+            var leaderLength = Math.Max(0, settings.AttachedLength + settings.FreeLength) * scale;
+            var minimumDistance = leaderLength > 0 ? leaderLength : Math.Max(0, settings.MinimumOffsetMillimeters / 304.8);
 
             return new TagLayout
             {
                 TagTypeId = tagTypeId,
                 Anchor = anchor,
-                Head = anchor + offsetDirection.Multiply(leaderLength > 0 ? leaderLength : safeMinimumOffset),
-                SafeMinimumOffset = safeMinimumOffset,
+                Direction = offsetDirection,
+                Head = anchor + offsetDirection.Multiply(minimumDistance),
+                MinimumDistance = minimumDistance,
+                Clearance = ClearanceOnPaperMillimeters / 304.8 * scale,
+                IsNextToElement = leaderLength <= 0,
+
+                // A tag with a fixed orientation goes to the side the element faces, but only a Model tag turns with it
                 RotationAngle = TagTypeOrientationResolver.ResolveOrientation(
                     settings.Angle,
-                    settings.DetectElementRotation,
+                    settings.DetectElementRotation && settings.Orientation == TagOrientation.AnyModelDirection,
                     usingDirectionOverride,
                     target,
                     view,
@@ -150,8 +153,8 @@ namespace SmartTags.Services
         }
 
         /// <summary>
-        /// Gives a new or <see cref="Reset"/> tag its type, position, rotation and leader. With a detector the tag moves
-        /// clear of obstacles.
+        /// Gives a new or <see cref="Reset"/> tag its type, position, rotation and leader. With obstacles collected in the
+        /// detector the tag moves clear of them.
         /// </summary>
         public static TagLayoutResult Apply(
             Document doc,
@@ -178,25 +181,34 @@ namespace SmartTags.Services
                 result.TypeApplied = TryChange(() => tag.ChangeTypeId(layout.TagTypeId));
             }
 
-            if (detector != null)
+            var measurer = detector ?? new TagCollisionDetector(view, 0);
+            var tagBox = detector != null || layout.IsNextToElement ? MeasureTagBox(doc, view, tag, layout, measurer) : null;
+            if (tagBox != null && layout.IsNextToElement)
             {
-                var tagBox = MeasureTagBox(doc, view, tag, layout, detector);
-                if (tagBox != null)
+                var distance = measurer.GetDistanceToClear(layout.Anchor, layout.Direction, tagBox, target, layout.Clearance);
+                var closeHead = layout.Anchor + layout.Direction.Multiply(Math.Max(layout.MinimumDistance, distance));
+                if (TryChange(() => tag.TagHeadPosition = closeHead))
                 {
-                    var freeHead = detector.FindValidPosition(layout.Anchor, head, tagBox, target, layout.SafeMinimumOffset, out var collisionFree);
-                    if ((freeHead - head).GetLength() > 1e-6 && TryChange(() => tag.TagHeadPosition = freeHead))
-                    {
-                        head = freeHead;
-                    }
+                    head = closeHead;
+                }
+            }
 
-                    result.CollisionFree = collisionFree;
-                    result.Bounds = tagBox.Offset(head.DotProduct(view.RightDirection), head.DotProduct(view.UpDirection));
-                    if (settings.HasLeader)
-                    {
-                        result.Bounds = result.Bounds.Include(
-                            layout.Anchor.DotProduct(view.RightDirection),
-                            layout.Anchor.DotProduct(view.UpDirection));
-                    }
+            if (detector != null && tagBox != null)
+            {
+                var freeHead = detector.FindValidPosition(
+                    layout.Anchor, head, tagBox, target, layout.Clearance, layout.MinimumDistance, out var collisionFree);
+                if ((freeHead - head).GetLength() > 1e-6 && TryChange(() => tag.TagHeadPosition = freeHead))
+                {
+                    head = freeHead;
+                }
+
+                result.CollisionFree = collisionFree;
+                result.Bounds = tagBox.Offset(head.DotProduct(view.RightDirection), head.DotProduct(view.UpDirection));
+                if (settings.HasLeader)
+                {
+                    result.Bounds = result.Bounds.Include(
+                        layout.Anchor.DotProduct(view.RightDirection),
+                        layout.Anchor.DotProduct(view.UpDirection));
                 }
             }
 
@@ -269,7 +281,16 @@ namespace SmartTags.Services
         public ElementId TagTypeId { get; set; }
         public XYZ Anchor { get; set; }
         public XYZ Head { get; set; }
-        public double SafeMinimumOffset { get; set; }
+        public XYZ Direction { get; set; }
+
+        /// <summary>Smallest distance from the anchor to the head.</summary>
+        public double MinimumDistance { get; set; }
+
+        /// <summary>Smallest distance between the element and the tag.</summary>
+        public double Clearance { get; set; }
+
+        /// <summary>True when no leader length is set, so that the size of the tag and the element gives the distance.</summary>
+        public bool IsNextToElement { get; set; }
         public double RotationAngle { get; set; }
     }
 

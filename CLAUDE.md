@@ -67,11 +67,13 @@ SmartTags is a Revit add-in that assists with intelligent tag placement and conf
   - `Compute()` / `Apply()`: Work out and apply type, position, rotation and leader; `Reset()` prepares an existing tag for `Apply()`
   - Takes its input from `TagLayoutSettings`
 - **TagTarget** (`Services/TagTarget.cs`): An element in the host or in a link, in host coordinates; `Key` identifies it across links
+- **VisibleGeometryService** (`Services/VisibleGeometryService.cs`): Box of what the view really draws of an element; Revit's own box also holds invisible parts of a family
+- **TagFrameService** (`Services/TagFrameService.cs`): Size of a tag's visible frame, read once from the tag family. `Load()` must run before the transaction starts
 - **DirectionTagTypeResolver** / **DirectionWords**: Match direction tag types by whole words in English and Estonian
 - **TagCollisionDetector** (`Services/TagCollisionDetector.cs`): Collision detection with spatial indexing
   - `SpatialIndex2D`: Uniform grid for broad-phase filtering in view-plane coordinates
   - `CollectObstacles()`: Tags and obstacle categories (by `BuiltInCategory`) in the host and in links; can leave out specific tags
-  - `FindValidPosition()`: Intended position, then further out on the same side, then radial search, then least overlap
+  - `FindValidPosition()`: Intended position, then further out on the same side, the opposite side, the other two sides, radial search, least overlap
   - `GetPerformanceDiagnostics()`: Performance logging for optimization verification
 - **TagTypeOrientationResolver** (`Services/TagTypeOrientationResolver.cs`): Separates tag type selection from orientation
   - `ResolveTagType()`: Determines tag type based on direction override

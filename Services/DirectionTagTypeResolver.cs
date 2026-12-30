@@ -90,8 +90,9 @@ namespace SmartTags.Services
 
         /// <summary>
         /// The chosen type's own variant comes first ("Lock, Left" for "Lock, Right" of the same family), then other
-        /// types of its family, then any type of the category. The keyword narrows the choice by family or type name;
-        /// a keyword that fits no direction type is ignored.
+        /// types of its family. A family without direction types only gets those of other families that contain the
+        /// keyword: anything else would replace the chosen type with an unrelated one. The keyword also narrows the choice
+        /// within a family; there a keyword that fits no direction type is ignored.
         /// </summary>
         public static DirectionCheckResult MatchDirectionTagTypes(
             IList<DirectionTagTypeCandidate> tagTypes,
@@ -106,7 +107,8 @@ namespace SmartTags.Services
             var baseType = tagTypes.FirstOrDefault(type => type.TypeId == baseTagTypeId);
             if (baseType != null)
             {
-                candidates = NarrowIfAny(candidates, type => type.FamilyName == baseType.FamilyName);
+                var ownFamily = candidates.Where(type => type.FamilyName == baseType.FamilyName).ToList();
+                candidates = ownFamily.Count > 0 ? ownFamily : candidates.Where(type => type.ContainsText(keyword)).ToList();
             }
 
             return new DirectionCheckResult

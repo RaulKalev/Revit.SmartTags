@@ -106,10 +106,14 @@ namespace SmartTags.Services
 
             foreach (var target in hostElements.Concat(TagTarget.CollectFromLinks(doc, _view, categoryFilter)))
             {
-                foreach (var bounds in GetBounds(target))
+                // Measuring the drawn symbol takes time, so that waits until a tag comes near the element
+                var boxes = GetBounds(target, false);
+                if (boxes.Count == 1)
                 {
-                    AddObstacle(bounds);
+                    boxes[0].MeasureVisible = () => GetBounds(target, true).FirstOrDefault();
                 }
+
+                boxes.ForEach(AddObstacle);
             }
         }
 
@@ -135,17 +139,19 @@ namespace SmartTags.Services
         }
 
         /// <summary>
-        /// Finds the head position for a tag: the intended one when it is free, else the closest free one, else the one
-        /// that covers the least.
+        /// Finds the head position for a tag: the intended one when it is free, else the closest one on another side of the
+        /// element, else the closest free one around it, else the one that covers the least.
         /// </summary>
         /// <param name="tagBox">The tag's box relative to its head, in view-plane coordinates.</param>
         /// <param name="host">The tagged element; the tag stays clear of it whatever its category.</param>
-        /// <param name="minDistance">Smallest distance from the anchor for positions other than the intended one.</param>
+        /// <param name="clearance">Smallest distance between the tag and the element for positions other than the intended one.</param>
+        /// <param name="minDistance">Smallest distance from the anchor to the head for those positions.</param>
         public XYZ FindValidPosition(
             XYZ anchor,
             XYZ intendedHead,
             ObstacleBounds tagBox,
             TagTarget host,
+            double clearance,
             double minDistance,
             out bool foundValidPosition)
         {
@@ -156,16 +162,16 @@ namespace SmartTags.Services
             var offsetY = offset.DotProduct(up);
             var distance = Math.Sqrt(offsetX * offsetX + offsetY * offsetY);
 
-            var minRadius = Math.Max(distance, Math.Max(minDistance, 0.5));
+            var minRadius = Math.Max(distance, 0.5);
             var maxRadius = Math.Max(5.0, minRadius * 3.0);
-            var radiusStep = Math.Max(0.1, _view.Scale / 120.0); // scale-dependent step
+            var radiusStep = Math.Max(0.1, _view.Scale / 300.0); // about 1 mm on paper
 
             var search = new PositionSearch(
                 this,
                 tagBox.Offset(anchor.DotProduct(right), anchor.DotProduct(up)),
                 anchor.DotProduct(right),
                 anchor.DotProduct(up),
-                GetBounds(host),
+                GetBounds(host, true),
                 2.0 * maxRadius);
 
             foundValidPosition = true;
@@ -174,15 +180,26 @@ namespace SmartTags.Services
                 return intendedHead;
             }
 
-            // Only the tagged element in the way: move on in the chosen direction rather than to another side
             if (distance > 1e-9)
             {
-                var push = search.GetDistanceToClearHost(offsetX, offsetY, offsetX / distance, offsetY / distance, minRadius);
-                var pushedX = offsetX * (1 + push / distance);
-                var pushedY = offsetY * (1 + push / distance);
-                if (push > 0 && search.IsFree(pushedX, pushedY))
+                var directionX = offsetX / distance;
+                var directionY = offsetY / distance;
+
+                // Only the tagged element in the way: move on in the chosen direction rather than to another side
+                var push = search.GetDistanceToClearHost(offsetX, offsetY, directionX, directionY, GetClearance(clearance));
+                if (push > 0 && push <= minRadius && search.IsFree(offsetX + directionX * push, offsetY + directionY * push))
                 {
-                    return ToHead(pushedX, pushedY);
+                    return ToHead(offsetX + directionX * push, offsetY + directionY * push);
+                }
+
+                // Then the opposite side and the two sides in between, each as close to the element as the chosen one
+                foreach (var side in new[] { (-directionX, -directionY), (-directionY, directionX), (directionY, -directionX) })
+                {
+                    var reach = GetReach(side.Item1, side.Item2);
+                    if (search.IsFree(side.Item1 * reach, side.Item2 * reach))
+                    {
+                        return ToHead(side.Item1 * reach, side.Item2 * reach);
+                    }
                 }
             }
 
@@ -192,13 +209,18 @@ namespace SmartTags.Services
             var leastOverlap = search.GetOverlapArea(offsetX, offsetY);
             var leastOverlapDistance = 0.0;
 
-            for (double radius = minRadius; radius <= maxRadius; radius += radiusStep)
+            // Rings around the element, starting where the tag just clears it in each direction
+            var reaches = Enumerable.Range(0, AngularSamples)
+                .Select(i => GetReach(Math.Cos(2.0 * Math.PI * i / AngularSamples), Math.Sin(2.0 * Math.PI * i / AngularSamples)))
+                .ToList();
+
+            for (double extra = 0; extra <= maxRadius - minRadius; extra += radiusStep)
             {
                 for (int i = 0; i < AngularSamples; i++)
                 {
                     var angle = 2.0 * Math.PI * i / AngularSamples;
-                    var x = radius * Math.Cos(angle);
-                    var y = radius * Math.Sin(angle);
+                    var x = (reaches[i] + extra) * Math.Cos(angle);
+                    var y = (reaches[i] + extra) * Math.Sin(angle);
                     var fromIntended = Math.Sqrt((x - offsetX) * (x - offsetX) + (y - offsetY) * (y - offsetY));
 
                     if (search.IsFree(x, y))
@@ -222,8 +244,8 @@ namespace SmartTags.Services
                     }
                 }
 
-                // Early exit if we found a good position
-                if (closest != null && closestDistance < radiusStep * 2)
+                // A tag belongs next to its element: the next ring is only for when this one is full
+                if (closest != null)
                 {
                     break;
                 }
@@ -232,10 +254,34 @@ namespace SmartTags.Services
             foundValidPosition = closest != null;
             return closest ?? leastCovering;
 
+            double GetReach(double directionX, double directionY)
+            {
+                return Math.Max(minDistance, search.GetDistanceToClearHost(0, 0, directionX, directionY, GetClearance(clearance)));
+            }
+
             XYZ ToHead(double x, double y)
             {
                 return intendedHead + right.Multiply(x - offsetX) + up.Multiply(y - offsetY);
             }
+        }
+
+        /// <summary>
+        /// How far from the anchor the head has to be in a direction for the tag to stay clear of the tagged element.
+        /// </summary>
+        /// <param name="tagBox">The tag's box relative to its head, in view-plane coordinates.</param>
+        public double GetDistanceToClear(XYZ anchor, XYZ direction, ObstacleBounds tagBox, TagTarget host, double clearance)
+        {
+            var anchorX = anchor.DotProduct(_view.RightDirection);
+            var anchorY = anchor.DotProduct(_view.UpDirection);
+            var search = new PositionSearch(this, tagBox.Offset(anchorX, anchorY), anchorX, anchorY, GetBounds(host, true), double.MaxValue);
+            return search.GetDistanceToClearHost(
+                0, 0, direction.DotProduct(_view.RightDirection), direction.DotProduct(_view.UpDirection), GetClearance(clearance));
+        }
+
+        // Overlaps counts the gap on both boxes; the small extra keeps the result just clear of the limit
+        private double GetClearance(double clearance)
+        {
+            return Math.Max(clearance, 2.0 * _gapInFeet) + 1e-6;
         }
 
         /// <summary>Tracks a tag placed in this run, so that the next ones stay clear of it.</summary>
@@ -252,11 +298,12 @@ namespace SmartTags.Services
         /// View-plane bounds of an element. A straight element at an angle to the view gives several boxes along its
         /// length: one box around a diagonal wall would block the rooms on both sides of it.
         /// </summary>
-        public List<ObstacleBounds> GetBounds(TagTarget target)
+        /// <param name="visibleOnly">Measures what the view draws of the element instead of its larger bounding box.</param>
+        private List<ObstacleBounds> GetBounds(TagTarget target, bool visibleOnly)
         {
             try
             {
-                var bounds = GetViewPlaneBounds(target.GetBoundingBox(_view));
+                var bounds = GetViewPlaneBounds(visibleOnly ? target.GetVisibleBox(_view) : target.GetBoundingBox(_view));
                 if (bounds == null)
                 {
                     return new List<ObstacleBounds>();
@@ -296,7 +343,10 @@ namespace SmartTags.Services
             return new ObstacleBounds(xs.Min(), xs.Max(), ys.Min(), ys.Max());
         }
 
-        /// <summary>View-plane bounds of a tag as it is now, including its leader when it has one.</summary>
+        /// <summary>
+        /// View-plane bounds of a tag as it is now, including its leader when it has one. A tag without a leader that shows
+        /// its text in a frame gives the frame.
+        /// </summary>
         public ObstacleBounds GetTagBounds(IndependentTag tag)
         {
             try
@@ -304,7 +354,7 @@ namespace SmartTags.Services
                 var bounds = GetViewPlaneBounds(tag.get_BoundingBox(_view));
                 if (bounds != null)
                 {
-                    return bounds;
+                    return (tag.HasLeader ? null : GetFrameBounds(tag, bounds)) ?? bounds;
                 }
 
                 // Fallback: tag head position with a small buffer (0.1 feet = ~30mm)
@@ -317,6 +367,29 @@ namespace SmartTags.Services
             {
                 return null;
             }
+        }
+
+        /// <summary>The frame of a tag where it is now; null when it has none or the frame does not match the tag.</summary>
+        private ObstacleBounds GetFrameBounds(IndependentTag tag, ObstacleBounds tagBounds)
+        {
+            var frame = TagFrameService.GetFrame(tag.Document, tag.GetTypeId());
+            if (frame == null)
+            {
+                return null;
+            }
+
+            var angle = tag.TagOrientation == TagOrientation.Vertical
+                ? Math.PI / 2.0
+                : tag.TagOrientation == TagOrientation.AnyModelDirection ? tag.RotationAngle : 0.0;
+            var head = tag.TagHeadPosition;
+            var bounds = frame.Transform(Math.Max(1, _view.Scale), angle).Offset(
+                head.DotProduct(_view.RightDirection),
+                head.DotProduct(_view.UpDirection));
+
+            const double tolerance = 0.01;
+            var isInside = bounds.MinX > tagBounds.MinX - tolerance && bounds.MaxX < tagBounds.MaxX + tolerance &&
+                           bounds.MinY > tagBounds.MinY - tolerance && bounds.MaxY < tagBounds.MaxY + tolerance;
+            return isInside ? bounds : null;
         }
 
         private static double MillimetersToFeet(double mm)
@@ -385,27 +458,26 @@ namespace SmartTags.Services
                 return GetNearby(box).Sum(obstacle => ComputeOverlapArea(box, obstacle));
             }
 
-            /// <summary>How far the tag must move in a direction to clear its host; 0 when that takes more than the limit.</summary>
-            public double GetDistanceToClearHost(double x, double y, double directionX, double directionY, double limit)
+            /// <summary>How far the tag must move in a direction to be clear of its host.</summary>
+            public double GetDistanceToClearHost(double x, double y, double directionX, double directionY, double clearance)
             {
-                // Overlaps counts the gap on both boxes; the small extra keeps the result just clear of the limit
-                var gap = 2.0 * _detector._gapInFeet + 1e-6;
+                // Every step passes the box that is in the way, and none comes back
                 var distance = 0.0;
-                while (distance <= limit)
+                foreach (var _ in _host)
                 {
                     var box = _boxAtAnchor.Offset(x + directionX * distance, y + directionY * distance);
-                    var blocking = _host.FirstOrDefault(bounds => box.Overlaps(bounds, _detector._gapInFeet));
+                    var blocking = _host.FirstOrDefault(bounds => box.Overlaps(bounds, (clearance - 1e-9) / 2.0));
                     if (blocking == null)
                     {
-                        return distance;
+                        break;
                     }
 
                     distance += Math.Min(
-                        GetDistanceToClear(directionX, box.MinX, box.MaxX, blocking.MinX - gap, blocking.MaxX + gap),
-                        GetDistanceToClear(directionY, box.MinY, box.MaxY, blocking.MinY - gap, blocking.MaxY + gap));
+                        GetDistanceToClear(directionX, box.MinX, box.MaxX, blocking.MinX - clearance, blocking.MaxX + clearance),
+                        GetDistanceToClear(directionY, box.MinY, box.MaxY, blocking.MinY - clearance, blocking.MaxY + clearance));
                 }
 
-                return 0;
+                return distance;
             }
 
             private static double GetDistanceToClear(double direction, double min, double max, double blockedMin, double blockedMax)
@@ -424,6 +496,8 @@ namespace SmartTags.Services
                 _detector._spatialFilteredChecks += obstacles.Count;
 
                 return obstacles
+                    .Where(obstacle => box.Overlaps(obstacle, _detector._gapInFeet))
+                    .Select(obstacle => obstacle.Visible)
                     .Where(obstacle => !IsSurroundingArea(obstacle))
                     .Concat(_detector._newTagsIndex.GetNearbyObstacles(box))
                     .Concat(_host);
@@ -456,6 +530,14 @@ namespace SmartTags.Services
 
         public class ObstacleBounds
         {
+            private ObstacleBounds _visible;
+
+            /// <summary>Measures the visible part of the obstacle; null when these bounds are all there is.</summary>
+            public Func<ObstacleBounds> MeasureVisible { get; set; }
+
+            /// <summary>What the view draws within these bounds, measured on first use.</summary>
+            public ObstacleBounds Visible => _visible ?? (_visible = MeasureVisible?.Invoke() ?? this);
+
             public double MinX { get; }
             public double MaxX { get; }
             public double MinY { get; }
@@ -472,6 +554,16 @@ namespace SmartTags.Services
             public ObstacleBounds Offset(double x, double y)
             {
                 return new ObstacleBounds(MinX + x, MaxX + x, MinY + y, MaxY + y);
+            }
+
+            /// <summary>The box around this one after scaling and rotating it about the origin.</summary>
+            public ObstacleBounds Transform(double scale, double angle)
+            {
+                var cos = scale * Math.Cos(angle);
+                var sin = scale * Math.Sin(angle);
+                var xs = new[] { MinX * cos - MinY * sin, MinX * cos - MaxY * sin, MaxX * cos - MinY * sin, MaxX * cos - MaxY * sin };
+                var ys = new[] { MinX * sin + MinY * cos, MinX * sin + MaxY * cos, MaxX * sin + MinY * cos, MaxX * sin + MaxY * cos };
+                return new ObstacleBounds(xs.Min(), xs.Max(), ys.Min(), ys.Max());
             }
 
             /// <summary>The same box, enlarged to include a point.</summary>
