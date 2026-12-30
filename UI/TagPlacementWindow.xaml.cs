@@ -43,6 +43,7 @@ namespace SmartTags.UI
         private const string DetectRotationKey = "TagPlacementWindow.DetectRotation";
         private const string AnchorPointKey = "TagPlacementWindow.AnchorPoint";
         private const string SkipIfTaggedKey = "TagPlacementWindow.SkipIfTagged";
+        private const string IncludeLinksKey = "TagPlacementWindow.IncludeLinks";
         private const string PlacementDirectionKey = "TagPlacementWindow.PlacementDirection";
         private const string CollisionDetectionEnabledKey = "TagPlacementWindow.CollisionDetectionEnabled";
         private const string CollisionGapKey = "TagPlacementWindow.CollisionGap";
@@ -67,6 +68,9 @@ namespace SmartTags.UI
         private readonly ExternalEvent _activeSelectionExternalEvent;
         private readonly DetailLineAnnotationHandler _detailLineAnnotationHandler;
         private readonly ExternalEvent _detailLineAnnotationExternalEvent;
+        private readonly ExternalEvent _refreshTagOptionsExternalEvent;
+        private Document _tagOptionsDocument;
+        private bool _isRefreshingTagOptions;
         private bool _isUpdatingPlacementDirection;
         private bool _isUpdatingRetagMode;
         private bool _isActiveSelectionModeActive;
@@ -111,17 +115,21 @@ namespace SmartTags.UI
             _tagPlacementHandler.OnStatusMessage = ShowStatusMessage;
             _tagPlacementExternalEvent = ExternalEvent.Create(_tagPlacementHandler);
 
-            _retagApplyHandler = new RetagApplyHandler();
+            _retagApplyHandler = new RetagApplyHandler { OnCompleted = ShowRetagResult };
             _retagApplyExternalEvent = ExternalEvent.Create(_retagApplyHandler);
 
-            _retagConfirmationHandler = new RetagConfirmationHandler();
+            _retagConfirmationHandler = new RetagConfirmationHandler { OnCompleted = ShowRetagResult };
             _retagConfirmationExternalEvent = ExternalEvent.Create(_retagConfirmationHandler);
 
-            _activeSelectionHandler = new ActiveSelectionTagHandler();
+            _activeSelectionHandler = new ActiveSelectionTagHandler { OnStatusMessage = ShowStatusMessage };
             _activeSelectionExternalEvent = ExternalEvent.Create(_activeSelectionHandler);
 
             _detailLineAnnotationHandler = new DetailLineAnnotationHandler();
             _detailLineAnnotationExternalEvent = ExternalEvent.Create(_detailLineAnnotationHandler);
+
+            // Coming back to the window: another project may be active, or a tag family may have been loaded
+            _refreshTagOptionsExternalEvent = ExternalEvent.Create(new RefreshTagOptionsHandler { OnRefresh = RefreshTagOptions });
+            Activated += (s, e) => _refreshTagOptionsExternalEvent.Raise();
 
             LoadThemeState();
             LoadLeaderSettings();
@@ -178,7 +186,7 @@ namespace SmartTags.UI
             OrientationOptions.Clear();
             OrientationOptions.Add(new OrientationOption("Horizontal", TagOrientation.Horizontal));
             OrientationOptions.Add(new OrientationOption("Vertical", TagOrientation.Vertical));
-            OrientationOptions.Add(new OrientationOption("Model", TagOrientation.Horizontal));
+            OrientationOptions.Add(new OrientationOption("Model", TagOrientation.AnyModelDirection));
             OrientationComboBox.SelectedIndex = 0;
         }
 
@@ -187,16 +195,11 @@ namespace SmartTags.UI
             TagCategories.Clear();
             TagTypes.Clear();
             _tagTypesByCategory.Clear();
+            _tagOptionsDocument = doc;
 
             if (doc != null)
             {
-                var tagSymbols = new FilteredElementCollector(doc)
-                    .OfClass(typeof(FamilySymbol))
-                    .Cast<FamilySymbol>()
-                    .Where(symbol => symbol.Category != null && IsTagCategory(symbol.Category))
-                    .ToList();
-
-                var grouped = tagSymbols
+                var grouped = CollectTagSymbols(doc)
                     .GroupBy(symbol => symbol.Category.Id)
                     .OrderBy(group => group.First().Category.Name);
 
@@ -230,6 +233,127 @@ namespace SmartTags.UI
                 TagCategories.Add(new TagCategoryOption(wireCatId, wireCatId, "Wires", string.Empty));
 
             // Don't select category here - wait for Loaded event to ensure bindings are ready
+        }
+
+        private static List<FamilySymbol> CollectTagSymbols(Document doc)
+        {
+            return new FilteredElementCollector(doc)
+                .OfClass(typeof(FamilySymbol))
+                .Cast<FamilySymbol>()
+                .Where(symbol => symbol.Category != null && IsTagCategory(symbol.Category))
+                .ToList();
+        }
+
+        /// <summary>
+        /// Reloads the lists when another project is active or its tag types changed, and picks the same category and
+        /// tag types again by name. Called by Revit through the external event.
+        /// </summary>
+        private void RefreshTagOptions(Document doc)
+        {
+            if (doc == null || _isInitializing || _isActiveSelectionModeActive || _isDetailLineSelectionActive)
+            {
+                return;
+            }
+
+            if (IsTagOptionsDocument(doc) && HasCurrentTagTypes(doc))
+            {
+                return;
+            }
+
+            var category = CategoryComboBox.SelectedItem as TagCategoryOption;
+            var treatWireAsDetailLine = TreatWireAsDetailLineCheckBox.IsChecked == true;
+            var tagTypeName = GetSelectedTypeName(TagTypeComboBox);
+            var leftName = GetSelectedTypeName(LeftTagTypeComboBox);
+            var rightName = GetSelectedTypeName(RightTagTypeComboBox);
+            var upName = GetSelectedTypeName(UpTagTypeComboBox);
+            var downName = GetSelectedTypeName(DownTagTypeComboBox);
+
+            _isRefreshingTagOptions = true;
+            try
+            {
+                LoadTagOptions(doc);
+
+                // Tag categories are built in, so their ids are the same in every project
+                CategoryComboBox.SelectedItem =
+                    TagCategories.FirstOrDefault(option => option.TagCategoryId == category?.TagCategoryId) ??
+                    TagCategories.FirstOrDefault(option => option.DisplayName == category?.DisplayName);
+                if (TreatWireAsDetailLineCheckBox.Visibility == System.Windows.Visibility.Visible)
+                {
+                    TreatWireAsDetailLineCheckBox.IsChecked = treatWireAsDetailLine;
+                }
+
+                // A type that is missing here stays empty: another one in its place would tag with the wrong content
+                TagTypeComboBox.SelectedItem = TagTypes.FirstOrDefault(option => option.DisplayName == tagTypeName);
+            }
+            finally
+            {
+                _isRefreshingTagOptions = false;
+            }
+
+            // Direction tag types chosen by hand override the keyword match
+            var refreshedCategory = CategoryComboBox.SelectedItem as TagCategoryOption;
+            if (refreshedCategory != null && (leftName ?? rightName ?? upName ?? downName) != null)
+            {
+                FillDirectionTagTypeLists(refreshedCategory.TagCategoryId);
+            }
+
+            AutoApplyDirectionTagTypes();
+            SelectByName(LeftTagTypeComboBox, LeftTagTypes, leftName);
+            SelectByName(RightTagTypeComboBox, RightTagTypes, rightName);
+            SelectByName(UpTagTypeComboBox, UpTagTypes, upName);
+            SelectByName(DownTagTypeComboBox, DownTagTypes, downName);
+
+            if (tagTypeName != null && TagTypeComboBox.SelectedItem == null)
+            {
+                ShowStatusMessage($"'{tagTypeName}' is not loaded in this project. Choose a tag type.", true);
+            }
+        }
+
+        private static string GetSelectedTypeName(System.Windows.Controls.ComboBox comboBox)
+        {
+            return (comboBox.SelectedItem as TagTypeOption)?.DisplayName;
+        }
+
+        private static void SelectByName(System.Windows.Controls.ComboBox comboBox, IEnumerable<TagTypeOption> options, string name)
+        {
+            var match = options.FirstOrDefault(option => option.DisplayName == name);
+            if (match != null)
+            {
+                comboBox.SelectedItem = match;
+            }
+        }
+
+        private bool HasCurrentTagTypes(Document doc)
+        {
+            var loaded = new HashSet<string>(_tagTypesByCategory.Values
+                .SelectMany(types => types)
+                .Select(type => $"{type.TypeId}|{type.DisplayName}"));
+
+            return loaded.SetEquals(CollectTagSymbols(doc)
+                .Select(symbol => new TagTypeOption(symbol.Id, symbol.Family?.Name ?? string.Empty, symbol.Name))
+                .Select(type => $"{type.TypeId}|{type.DisplayName}"));
+        }
+
+        private bool IsTagOptionsDocument(Document doc)
+        {
+            return _tagOptionsDocument != null && _tagOptionsDocument.IsValidObject && _tagOptionsDocument.Equals(doc);
+        }
+
+        /// <summary>
+        /// The ids in the lists belong to one project. False, with a notice, when another project became active and the
+        /// lists are not reloaded yet.
+        /// </summary>
+        private bool CheckTagOptionsCurrent()
+        {
+            var doc = _uiApplication?.ActiveUIDocument?.Document;
+            if (doc == null || IsTagOptionsDocument(doc))
+            {
+                return true; // Without a document the action itself says what is missing
+            }
+
+            _refreshTagOptionsExternalEvent.Raise();
+            ShowNotice("Another project is active now. The tag types were reloaded for it: check the tag type and try again.");
+            return false;
         }
 
         private static bool IsDetailLineCategory(TagCategoryOption option)
@@ -279,8 +403,11 @@ namespace SmartTags.UI
                 TreatWireAsDetailLineCheckBox.IsChecked = false;
                 TreatWireAsDetailLineCheckBox.Visibility = System.Windows.Visibility.Collapsed;
             }
+            // A developer tool: only shown while a debugger is attached to Revit
             if (WireDiagnosticButton != null)
-                WireDiagnosticButton.Visibility = System.Windows.Visibility.Collapsed;
+                WireDiagnosticButton.Visibility = IsWireCategory(option) && System.Diagnostics.Debugger.IsAttached
+                    ? System.Windows.Visibility.Visible
+                    : System.Windows.Visibility.Collapsed;
 
             if (option != null)
             {
@@ -326,8 +453,6 @@ namespace SmartTags.UI
                     // Show the wire checkbox; populate with wire tag types for normal wire tagging
                     if (TreatWireAsDetailLineCheckBox != null)
                         TreatWireAsDetailLineCheckBox.Visibility = System.Windows.Visibility.Visible;
-                    if (WireDiagnosticButton != null)
-                        WireDiagnosticButton.Visibility = System.Windows.Visibility.Visible;
 
                     if (_tagTypesByCategory.TryGetValue(option.TagCategoryId, out var wireTypes))
                     {
@@ -357,8 +482,8 @@ namespace SmartTags.UI
             // Prevent WPF from auto-selecting the first item
             TagTypeComboBox.SelectedIndex = -1;
 
-            // Don't auto-select anything during initialization or preset loading
-            if (!_isLoadingPreset && !_isInitializing)
+            // Don't auto-select anything during initialization, preset loading or a refresh
+            if (!_isLoadingPreset && !_isInitializing && !_isRefreshingTagOptions)
             {
                 ApplySavedTagTypeSelection();
             }
@@ -373,7 +498,15 @@ namespace SmartTags.UI
             _detailLineAnnotationHandler.DiagnosticMode = true;
             _detailLineAnnotationHandler.UseWireElements = true;
             _detailLineAnnotationExternalEvent.Raise();
-            _detailLineAnnotationHandler.DiagnosticMode = false;
+        }
+
+        private void TagTypeComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            // The direction variants belong to the chosen tag type
+            if (TagTypeComboBox?.SelectedItem != null)
+            {
+                AutoApplyDirectionTagTypes();
+            }
         }
 
         private void TreatWireAsDetailLine_Changed(object sender, RoutedEventArgs e)
@@ -550,6 +683,8 @@ namespace SmartTags.UI
 
         private void TagAllButton_Click(object sender, RoutedEventArgs e)
         {
+            if (!CheckTagOptionsCurrent()) return;
+
             var categoryOption = CategoryComboBox?.SelectedItem as TagCategoryOption;
             if (IsTreatedAsDetailLine(categoryOption))
             {
@@ -570,6 +705,8 @@ namespace SmartTags.UI
 
         private void TagSelectedButton_Click(object sender, RoutedEventArgs e)
         {
+            if (!CheckTagOptionsCurrent()) return;
+
             var categoryOption = CategoryComboBox?.SelectedItem as TagCategoryOption;
             if (IsTreatedAsDetailLine(categoryOption))
             {
@@ -648,112 +785,95 @@ namespace SmartTags.UI
                 return false;
             }
 
-            var hasLeader = LeaderLineCheckBox?.IsChecked == true;
-            double leaderLength = 0;
-            double attachedLength = 0;
-            double freeLength = 0;
-            
-            // Always parse leader length even if leader is disabled - we still use it for placement offset
-            if (!TryParseLength(LeaderLengthTextBox?.Text, out leaderLength, out var lengthError))
+            if (!TryReadLayoutSettings(out var settings, out var settingsError))
             {
-                ShowNotice(lengthError, NoticeKind.Warning);
+                ShowNotice(settingsError, NoticeKind.Warning);
                 return false;
             }
-
-            double angleRadians;
-            if (!TryParseAngle(AngleTextBox?.Text, out angleRadians, out var angleError))
-            {
-                ShowNotice(angleError, NoticeKind.Warning);
-                return false;
-            }
-
-            var orientationOption = OrientationComboBox?.SelectedItem as OrientationOption;
-            var orientation = orientationOption != null ? orientationOption.Orientation : TagOrientation.Horizontal;
 
             _tagPlacementHandler.CategoryId = categoryOption.ElementCategoryId;
-            _tagPlacementHandler.TagTypeId = tagTypeOption.TypeId;
-            _tagPlacementHandler.HasLeader = hasLeader;
-            _tagPlacementHandler.Direction = GetPlacementDirection();
-            _tagPlacementHandler.DetectElementRotation = DetectRotationCheckBox?.IsChecked == true;
-
-            var leaderType = LeaderTypeComboBox?.SelectedItem as LeaderTypeOption;
-            var applyToAttached = leaderType == null || leaderType.IsAttachedEnd;
-            
-            // Always apply leader length for placement offset, regardless of HasLeader state
-            attachedLength = applyToAttached ? leaderLength : 0;
-            freeLength = applyToAttached ? 0 : leaderLength;
-
-            _tagPlacementHandler.AttachedLength = attachedLength;
-            _tagPlacementHandler.FreeLength = freeLength;
-            _tagPlacementHandler.Orientation = orientation;
-            _tagPlacementHandler.AnchorPoint = GetAnchorPoint();
+            _tagPlacementHandler.Settings = settings;
             _tagPlacementHandler.SkipIfAlreadyTagged = SkipIfTaggedCheckBox?.IsChecked == true;
-            _tagPlacementHandler.TagCategoryId = categoryOption.TagCategoryId;
-            _tagPlacementHandler.LeaderEndCondition = GetLeaderEndCondition();
-            _tagPlacementHandler.Angle = angleRadians;
+            _tagPlacementHandler.IncludeLinks = IncludeLinksCheckBox?.IsChecked == true;
 
-            // Configure collision detection
-            _tagPlacementHandler.EnableCollisionDetection = CollisionDetectionCheckBox?.IsChecked == true;
-
-            if (_tagPlacementHandler.EnableCollisionDetection)
-            {
-                if (!TryParseCollisionGap(CollisionGapTextBox?.Text, out var gapMm, out var gapError))
-                {
-                    ShowNotice(gapError, NoticeKind.Warning);
-                    return false;
-                }
-                _tagPlacementHandler.CollisionGapMillimeters = gapMm;
-            }
-
-            // Configure minimum offset (when leader is disabled)
-            if (!TryParseLength(MinimumOffsetTextBox?.Text, out var minimumOffsetMm, out var offsetError))
-            {
-                ShowNotice(offsetError, NoticeKind.Warning);
-                return false;
-            }
-            _tagPlacementHandler.MinimumOffsetMillimeters = minimumOffsetMm;
-
+            _tagPlacementHandler.TargetKeys = null;
             if (useSelection)
             {
-                var selectionIds = uiDoc.Selection.GetElementIds();
-                if (selectionIds == null || selectionIds.Count == 0)
+                var selected = GetSelectedKeys(uiDoc)
+                    .Where(key => _tagPlacementHandler.IncludeLinks || key.LinkId == ElementId.InvalidElementId)
+                    .ToList();
+                if (selected.Count == 0)
                 {
                     ShowNotice("Select elements in the active view to tag.");
                     return false;
                 }
 
-                var filteredIds = new List<ElementId>();
-                foreach (var id in selectionIds)
-                {
-                    var element = doc.GetElement(id);
-                    if (element?.Category == null)
-                    {
-                        continue;
-                    }
-
-                    if (element.Category.Id == categoryOption.ElementCategoryId)
-                    {
-                        filteredIds.Add(id);
-                    }
-                }
-
-                if (filteredIds.Count == 0)
+                var matching = selected
+                    .Where(key => Services.TagTarget.FromKey(doc, key)?.Element.Category?.Id == categoryOption.ElementCategoryId)
+                    .ToList();
+                if (matching.Count == 0)
                 {
                     ShowNotice("No selected elements match the chosen category.");
                     return false;
                 }
 
-                _tagPlacementHandler.UseSelection = true;
-                _tagPlacementHandler.TargetElementIds = filteredIds;
+                _tagPlacementHandler.TargetKeys = matching;
             }
-            else
+
+            return true;
+        }
+
+        /// <summary>The selected elements, including elements picked inside a link (see <see cref="Services.TagTarget.Key"/>).</summary>
+        private static List<(ElementId LinkId, ElementId ElementId)> GetSelectedKeys(UIDocument uiDoc)
+        {
+            return uiDoc.Selection.GetElementIds()
+                .Select(id => (LinkId: ElementId.InvalidElementId, ElementId: id))
+                .Concat(uiDoc.Selection.GetReferences().Select(Services.TagTarget.GetKey))
+                .Distinct()
+                .ToList();
+        }
+
+        /// <summary>
+        /// Reads how tags should look and where they go. Tag all, Tag selected, Select and Retag all use these settings.
+        /// </summary>
+        private bool TryReadLayoutSettings(out Services.TagLayoutSettings settings, out string error)
+        {
+            settings = null;
+
+            // The leader length sets the distance even when the leader line is off
+            if (!TryParseLength(LeaderLengthTextBox?.Text, out var leaderLength, out error) ||
+                !TryParseAngle(AngleTextBox?.Text, out var angleRadians, out error) ||
+                !TryParseMillimeters(MinimumOffsetTextBox?.Text, out var minimumOffsetMm, out error))
             {
-                _tagPlacementHandler.UseSelection = false;
-                _tagPlacementHandler.TargetElementIds = null;
+                return false;
             }
 
-            _tagPlacementHandler.DirectionResolver = GetDirectionResolver();
+            var collisionGapMm = 1.0;
+            var avoidCollisions = CollisionDetectionCheckBox?.IsChecked == true;
+            if (avoidCollisions && !TryParseCollisionGap(CollisionGapTextBox?.Text, out collisionGapMm, out error))
+            {
+                return false;
+            }
 
+            var leaderEndCondition = GetLeaderEndCondition();
+            settings = new Services.TagLayoutSettings
+            {
+                TagTypeId = (TagTypeComboBox?.SelectedItem as TagTypeOption)?.TypeId ?? ElementId.InvalidElementId,
+                TagCategoryId = (CategoryComboBox?.SelectedItem as TagCategoryOption)?.TagCategoryId ?? ElementId.InvalidElementId,
+                DirectionResolver = GetDirectionResolver(),
+                Direction = GetPlacementDirection(),
+                DetectElementRotation = DetectRotationCheckBox?.IsChecked == true,
+                AnchorPoint = GetAnchorPoint(),
+                HasLeader = LeaderLineCheckBox?.IsChecked == true,
+                AttachedLength = leaderEndCondition == LeaderEndCondition.Attached ? leaderLength : 0,
+                FreeLength = leaderEndCondition == LeaderEndCondition.Attached ? 0 : leaderLength,
+                LeaderEndCondition = leaderEndCondition,
+                Orientation = (OrientationComboBox?.SelectedItem as OrientationOption)?.Orientation ?? TagOrientation.Horizontal,
+                Angle = angleRadians,
+                MinimumOffsetMillimeters = minimumOffsetMm,
+                EnableCollisionDetection = avoidCollisions,
+                CollisionGapMillimeters = collisionGapMm
+            };
             return true;
         }
 
@@ -839,6 +959,32 @@ namespace SmartTags.UI
             }
 
             if (!UnitFormatUtils.TryParse(units, SpecTypeId.Length, text, out length))
+            {
+                error = $"Invalid length value: {text}";
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Reads a field labelled mm: a plain number is millimetres whatever the project units are, and a number with a
+        /// unit (such as 30 cm) is converted.
+        /// </summary>
+        private bool TryParseMillimeters(string text, out double millimeters, out string error)
+        {
+            error = string.Empty;
+            if (!double.TryParse(text?.Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out millimeters))
+            {
+                if (!TryParseLength(text, out var feet, out error))
+                {
+                    return false;
+                }
+
+                millimeters = feet * 304.8;
+            }
+
+            if (millimeters < 0)
             {
                 error = $"Invalid length value: {text}";
                 return false;
@@ -986,9 +1132,10 @@ namespace SmartTags.UI
         {
             try
             {
-                var themeUri = new Uri(_isDarkMode
-                    ? "pack://application:,,,/SmartTags;component/UI/Themes/DarkTheme.xaml"
-                    : "pack://application:,,,/SmartTags;component/UI/Themes/LightTheme.xaml", UriKind.Absolute);
+                // From this very build: every Debug build has its own assembly name (see SmartTags.csproj)
+                var assemblyName = typeof(TagPlacementWindow).Assembly.GetName().Name;
+                var themeFile = _isDarkMode ? "DarkTheme.xaml" : "LightTheme.xaml";
+                var themeUri = new Uri($"/{assemblyName};component/UI/Themes/{themeFile}", UriKind.Relative);
 
                 var newDict = new ResourceDictionary { Source = themeUri };
 
@@ -1141,6 +1288,7 @@ namespace SmartTags.UI
             new KeyValuePair<string, string>("MinimumOffset", MinimumOffsetKey),
             new KeyValuePair<string, string>("RetagFullyAutomatic", RetagExecutionModeKey),
             new KeyValuePair<string, string>("SkipIfTagged", SkipIfTaggedKey),
+            new KeyValuePair<string, string>("IncludeLinks", IncludeLinksKey),
             new KeyValuePair<string, string>("DetailLineItemTypeName", DetailLineItemTypeNameKey),
             new KeyValuePair<string, string>("DetailLineOffset", DetailLineOffsetKey),
             new KeyValuePair<string, string>("DetailLineDirection", DetailLineDirectionKey),
@@ -1199,9 +1347,10 @@ namespace SmartTags.UI
         }
 
         /// <summary>
-        /// Display a temporary status message in the feedback line above the action bar for 5 seconds
+        /// Display a temporary status message in the feedback line above the action bar: 5 seconds for a success,
+        /// 10 seconds for something that needs attention
         /// </summary>
-        public void ShowStatusMessage(string message)
+        private void ShowStatusMessage(string message, bool needsAttention = false)
         {
             if (string.IsNullOrWhiteSpace(message))
             {
@@ -1214,13 +1363,15 @@ namespace SmartTags.UI
                 _statusTimer?.Stop();
 
                 StatusText.Text = message;
+                StatusIcon.Kind = needsAttention ? PackIconKind.AlertOutline : PackIconKind.CheckCircleOutline;
+                StatusIcon.SetResourceReference(ForegroundProperty, needsAttention ? "Status.Warning" : "Status.Ok");
                 StatusLine.Visibility = System.Windows.Visibility.Visible;
                 Motion.Play(StatusLine, 4);
 
-                // Hide the feedback line again after 5 seconds
+                // Hide the feedback line again
                 _statusTimer = new DispatcherTimer
                 {
-                    Interval = TimeSpan.FromSeconds(5)
+                    Interval = TimeSpan.FromSeconds(needsAttention ? 10 : 5)
                 };
                 _statusTimer.Tick += (s, e) =>
                 {
@@ -1569,6 +1720,11 @@ namespace SmartTags.UI
             {
                 SkipIfTaggedCheckBox.IsChecked = skipIfTagged;
             }
+
+            if (TryGetBool(config, IncludeLinksKey, out var includeLinks))
+            {
+                IncludeLinksCheckBox.IsChecked = includeLinks;
+            }
         }
 
         private void SavePlacementOptions()
@@ -1582,6 +1738,7 @@ namespace SmartTags.UI
                 config[DetectRotationKey] = DetectRotationCheckBox?.IsChecked == true;
                 config[AnchorPointKey] = GetAnchorPoint().ToString();
                 config[SkipIfTaggedKey] = SkipIfTaggedCheckBox?.IsChecked == true;
+                config[IncludeLinksKey] = IncludeLinksCheckBox?.IsChecked == true;
                 SaveConfig(config);
             }
             catch (Exception)
@@ -2014,126 +2171,46 @@ namespace SmartTags.UI
                 return;
             }
 
-            var uiDoc = _uiApplication.ActiveUIDocument;
-            var doc = uiDoc.Document;
-            var view = doc.ActiveView;
+            if (!CheckTagOptionsCurrent()) return;
 
-            if (view == null)
+            if (!TryReadLayoutSettings(out var settings, out var error))
             {
-                ShowNotice("No active view.");
+                ShowNotice(error, NoticeKind.Warning);
                 return;
             }
 
-            var adjustmentService = new Services.TagAdjustmentService
+            // The list holds detail items then, which are not tag types
+            if (IsTreatedAsDetailLine(CategoryComboBox?.SelectedItem as TagCategoryOption))
             {
-                Direction = GetPlacementDirection(),
-                DetectElementRotation = DetectRotationCheckBox?.IsChecked == true,
-                HasLeader = LeaderLineCheckBox?.IsChecked == true,
-                Orientation = (OrientationComboBox?.SelectedItem as OrientationOption)?.Orientation ?? TagOrientation.Horizontal,
-                EnableCollisionDetection = CollisionDetectionCheckBox?.IsChecked == true,
-                AnchorPoint = GetAnchorPoint(),
-                LeaderEndCondition = GetLeaderEndCondition()
-            };
-
-            if (!TryParseAngle(AngleTextBox?.Text, out var angleRadians, out var angleError))
-            {
-                ShowNotice(angleError, NoticeKind.Warning);
-                return;
-            }
-            adjustmentService.Angle = angleRadians;
-
-            // Always parse and apply leader length for placement offset, regardless of HasLeader state
-            if (!TryParseLength(LeaderLengthTextBox?.Text, out var leaderLength, out var lengthError))
-            {
-                ShowNotice(lengthError, NoticeKind.Warning);
-                return;
+                settings.TagTypeId = ElementId.InvalidElementId;
             }
 
-            var leaderType = LeaderTypeComboBox?.SelectedItem as LeaderTypeOption;
-            var applyToAttached = leaderType == null || leaderType.IsAttachedEnd;
-            adjustmentService.AttachedLength = applyToAttached ? leaderLength : 0;
-            adjustmentService.FreeLength = applyToAttached ? 0 : leaderLength;
-
-            if (adjustmentService.EnableCollisionDetection)
-            {
-                if (!TryParseCollisionGap(CollisionGapTextBox?.Text, out var gapMm, out var gapError))
-                {
-                    ShowNotice(gapError, NoticeKind.Warning);
-                    return;
-                }
-                adjustmentService.CollisionGapMillimeters = gapMm;
-            }
-
-            if (!TryParseLength(MinimumOffsetTextBox?.Text, out var minimumOffsetMm, out var offsetError))
-            {
-                ShowNotice(offsetError, NoticeKind.Warning);
-                return;
-            }
-            adjustmentService.MinimumOffsetMillimeters = minimumOffsetMm;
-
+            List<(ElementId LinkId, ElementId ElementId)> selected = null;
             if (useSelection)
             {
-                var selectionIds = uiDoc.Selection.GetElementIds();
-                if (selectionIds == null || selectionIds.Count == 0)
+                selected = GetSelectedKeys(_uiApplication.ActiveUIDocument);
+                if (selected.Count == 0)
                 {
-                    ShowNotice("Select elements in the active view to retag.");
+                    ShowNotice("Select tags or tagged elements in the active view to retag.");
                     return;
                 }
-
-                _retagApplyHandler.UseSelection = true;
-                _retagApplyHandler.TargetElementIds = selectionIds.ToList();
             }
-            else
-            {
-                _retagApplyHandler.UseSelection = false;
-                _retagApplyHandler.TargetElementIds = null;
-            }
-
-            _retagApplyHandler.AdjustmentService = adjustmentService;
 
             var isFullyAutomatic = RetagFullyAutomaticCheckBox?.IsChecked == true;
-
-            if (isFullyAutomatic)
+            var handler = isFullyAutomatic ? (RetagHandlerBase)_retagApplyHandler : _retagConfirmationHandler;
+            handler.SelectedKeys = selected;
+            handler.AdjustmentService = new Services.TagAdjustmentService
             {
-                _retagApplyExternalEvent.Raise();
+                Settings = settings,
+                ApplyChosenTagType = useSelection
+            };
 
-                System.Threading.Tasks.Task.Run(() =>
-                {
-                    System.Threading.Thread.Sleep(500);
-                    Dispatcher.Invoke(() =>
-                    {
-                        var result = _retagApplyHandler.LastResult;
-                        if (result != null)
-                        {
-                            ShowStatusMessage(result.GetSummaryMessage());
-                        }
-                    });
-                });
-            }
-            else
-            {
-                var operationMode = useSelection ? "Retag Selected" : "Normalize View";
+            (isFullyAutomatic ? _retagApplyExternalEvent : _retagConfirmationExternalEvent).Raise();
+        }
 
-                _retagConfirmationHandler.UseSelection = useSelection;
-                _retagConfirmationHandler.TargetElementIds = useSelection ? _retagApplyHandler.TargetElementIds : null;
-                _retagConfirmationHandler.OperationMode = operationMode;
-                _retagConfirmationHandler.AdjustmentService = adjustmentService;
-
-                _retagConfirmationExternalEvent.Raise();
-
-                System.Threading.Tasks.Task.Run(() =>
-                {
-                    System.Threading.Thread.Sleep(500);
-                    Dispatcher.Invoke(() =>
-                    {
-                        var result = _retagConfirmationHandler.LastResult;
-                        if (result != null)
-                        {
-                            ShowStatusMessage(result.GetSummaryMessage());
-                        }
-                    });
-                });
-            }
+        private void ShowRetagResult(RetagResult result)
+        {
+            ShowStatusMessage(result.GetSummaryMessage(), result.NeedsAttention);
         }
 
         private void LoadRetagExecutionMode()
@@ -2209,7 +2286,7 @@ namespace SmartTags.UI
 
         private void AutoApplyDirectionTagTypes()
         {
-            if (_uiApplication?.ActiveUIDocument?.Document == null)
+            if (_isRefreshingTagOptions || _uiApplication?.ActiveUIDocument?.Document == null)
             {
                 return;
             }
@@ -2231,7 +2308,8 @@ namespace SmartTags.UI
                 var checkResult = Services.DirectionTagTypeResolver.CheckDirectionTagTypes(
                     _uiApplication.ActiveUIDocument.Document,
                     categoryOption.TagCategoryId,
-                    keyword);
+                    keyword,
+                    (TagTypeComboBox?.SelectedItem as TagTypeOption)?.TypeId);
 
                 if (checkResult.Success)
                 {
@@ -2268,7 +2346,7 @@ namespace SmartTags.UI
                     return;
                 }
 
-                if (!ValidateDetailLineSettings()) return;
+                if (!CheckTagOptionsCurrent() || !ValidateDetailLineSettings()) return;
                 SaveDetailLineSettings();
                 _isDetailLineSelectionActive = true;
                 _detailLineSelectionViewId = _uiApplication?.ActiveUIDocument?.Document?.ActiveView?.Id;
@@ -2286,7 +2364,7 @@ namespace SmartTags.UI
                 return;
             }
 
-            if (!ValidateTagSettings())
+            if (!CheckTagOptionsCurrent() || !ValidateTagSettings())
             {
                 return;
             }
@@ -2332,6 +2410,12 @@ namespace SmartTags.UI
                 return false;
             }
 
+            if (!TryReadLayoutSettings(out _, out var error))
+            {
+                ShowNotice(error, NoticeKind.Warning);
+                return false;
+            }
+
             return true;
         }
 
@@ -2341,7 +2425,6 @@ namespace SmartTags.UI
             {
                 try
                 {
-                    ElementId selectedElementId = null;
                     TagCategoryOption categoryOption = null;
                     bool shouldContinue = true;
 
@@ -2372,7 +2455,8 @@ namespace SmartTags.UI
                             return;
                         }
 
-                        if (_activeSelectionViewId != null && view.Id != _activeSelectionViewId)
+                        // Projects from one template share view ids, so the project is checked too
+                        if ((_activeSelectionViewId != null && view.Id != _activeSelectionViewId) || !IsTagOptionsDocument(doc))
                         {
                             _isActiveSelectionModeActive = false;
                             UpdateActiveSelectionButton();
@@ -2389,18 +2473,17 @@ namespace SmartTags.UI
                             return;
                         }
 
+                        Reference reference;
                         try
                         {
-                            var filter = new Services.CategorySelectionFilter(categoryOption.ElementCategoryId);
-                            var reference = uiDoc.Selection.PickObject(
-                                Autodesk.Revit.UI.Selection.ObjectType.Element,
-                                filter,
+                            // PointOnElement is the only pick that reaches both the host model and the links
+                            var includeLinks = IncludeLinksCheckBox?.IsChecked == true;
+                            reference = uiDoc.Selection.PickObject(
+                                includeLinks
+                                    ? Autodesk.Revit.UI.Selection.ObjectType.PointOnElement
+                                    : Autodesk.Revit.UI.Selection.ObjectType.Element,
+                                new Services.CategorySelectionFilter(categoryOption.ElementCategoryId, includeLinks ? doc : null),
                                 "Click an element to tag (ESC twice to exit)");
-
-                            if (reference != null)
-                            {
-                                selectedElementId = reference.ElementId;
-                            }
                         }
                         catch (Autodesk.Revit.Exceptions.OperationCanceledException)
                         {
@@ -2417,13 +2500,17 @@ namespace SmartTags.UI
                             return;
                         }
 
-                        if (selectedElementId == null || selectedElementId == ElementId.InvalidElementId)
+                        // The settings can be changed between clicks
+                        if (!TryReadLayoutSettings(out var settings, out var error))
                         {
+                            ShowStatusMessage(error, true);
                             shouldContinue = false;
                             return;
                         }
 
-                        ConfigureActiveSelectionHandler(selectedElementId, categoryOption);
+                        _activeSelectionHandler.ElementToTag = Services.TagTarget.GetKey(reference);
+                        _activeSelectionHandler.Settings = settings;
+                        _activeSelectionHandler.SkipIfAlreadyTagged = SkipIfTaggedCheckBox?.IsChecked == true;
                         _activeSelectionExternalEvent.Raise();
                     });
 
@@ -2459,58 +2546,6 @@ namespace SmartTags.UI
             }
         }
 
-        private void ConfigureActiveSelectionHandler(ElementId elementId, TagCategoryOption categoryOption)
-        {
-            var tagTypeOption = TagTypeComboBox?.SelectedItem as TagTypeOption;
-            if (tagTypeOption == null)
-            {
-                return;
-            }
-
-            _activeSelectionHandler.ElementToTag = elementId;
-            _activeSelectionHandler.CategoryId = categoryOption.ElementCategoryId;
-            _activeSelectionHandler.TagTypeId = tagTypeOption.TypeId;
-            _activeSelectionHandler.TagCategoryId = categoryOption.TagCategoryId;
-            _activeSelectionHandler.HasLeader = LeaderLineCheckBox?.IsChecked == true;
-            _activeSelectionHandler.Direction = GetPlacementDirection();
-            _activeSelectionHandler.DetectElementRotation = DetectRotationCheckBox?.IsChecked == true;
-            _activeSelectionHandler.SkipIfAlreadyTagged = SkipIfTaggedCheckBox?.IsChecked == true;
-
-            var orientationOption = OrientationComboBox?.SelectedItem as OrientationOption;
-            _activeSelectionHandler.Orientation = orientationOption != null ? orientationOption.Orientation : TagOrientation.Horizontal;
-
-            TryParseAngle(AngleTextBox?.Text, out var angleRadians, out var _);
-            _activeSelectionHandler.Angle = angleRadians;
-
-            // Always parse and apply leader length for placement offset, regardless of HasLeader state
-            if (TryParseLength(LeaderLengthTextBox?.Text, out var leaderLength, out var _))
-            {
-                var leaderType = LeaderTypeComboBox?.SelectedItem as LeaderTypeOption;
-                var applyToAttached = leaderType == null || leaderType.IsAttachedEnd;
-                _activeSelectionHandler.AttachedLength = applyToAttached ? leaderLength : 0;
-                _activeSelectionHandler.FreeLength = applyToAttached ? 0 : leaderLength;
-            }
-
-            _activeSelectionHandler.EnableCollisionDetection = CollisionDetectionCheckBox?.IsChecked == true;
-
-            if (_activeSelectionHandler.EnableCollisionDetection)
-            {
-                if (TryParseCollisionGap(CollisionGapTextBox?.Text, out var gapMm, out var _))
-                {
-                    _activeSelectionHandler.CollisionGapMillimeters = gapMm;
-                }
-            }
-
-            if (TryParseLength(MinimumOffsetTextBox?.Text, out var minimumOffsetMm, out var _))
-            {
-                _activeSelectionHandler.MinimumOffsetMillimeters = minimumOffsetMm;
-            }
-
-            _activeSelectionHandler.AnchorPoint = GetAnchorPoint();
-            _activeSelectionHandler.LeaderEndCondition = GetLeaderEndCondition();
-            _activeSelectionHandler.DirectionResolver = GetDirectionResolver();
-        }
-
         private void DirectionCheckButton_Click(object sender, RoutedEventArgs e)
         {
             if (_uiApplication?.ActiveUIDocument == null)
@@ -2518,6 +2553,8 @@ namespace SmartTags.UI
                 ShowNotice("Open a document before checking direction tag types.");
                 return;
             }
+
+            if (!CheckTagOptionsCurrent()) return;
 
             var doc = _uiApplication.ActiveUIDocument.Document;
             var categoryOption = CategoryComboBox?.SelectedItem as TagCategoryOption;
@@ -2532,7 +2569,8 @@ namespace SmartTags.UI
             var checkResult = Services.DirectionTagTypeResolver.CheckDirectionTagTypes(
                 doc,
                 categoryOption.TagCategoryId,
-                keyword);
+                keyword,
+                (TagTypeComboBox?.SelectedItem as TagTypeOption)?.TypeId);
 
             if (!checkResult.Success)
             {
@@ -2545,7 +2583,7 @@ namespace SmartTags.UI
             ShowNotice(checkResult.GetSummary(), NoticeKind.Info, "Direction check");
         }
 
-        private void PopulateDirectionTagTypes(ElementId tagCategoryId, Services.DirectionCheckResult checkResult)
+        private void FillDirectionTagTypeLists(ElementId tagCategoryId)
         {
             LeftTagTypes.Clear();
             RightTagTypes.Clear();
@@ -2564,6 +2602,11 @@ namespace SmartTags.UI
                 UpTagTypes.Add(tagType);
                 DownTagTypes.Add(tagType);
             }
+        }
+
+        private void PopulateDirectionTagTypes(ElementId tagCategoryId, Services.DirectionCheckResult checkResult)
+        {
+            FillDirectionTagTypeLists(tagCategoryId);
 
             if (checkResult.LeftMatch != null && checkResult.LeftMatch.Found)
             {
@@ -3020,11 +3063,7 @@ namespace SmartTags.UI
                 return;
             }
 
-            var match = options.FirstOrDefault(option => option.DisplayName == name);
-            if (match != null)
-            {
-                comboBox.SelectedItem = match;
-            }
+            SelectByName(comboBox, options, name);
         }
 
         private static string ToSafeFileName(string name)
@@ -3092,7 +3131,8 @@ namespace SmartTags.UI
 
         /// <summary>
         /// True when the settings on screen differ from the stored preset. Only the values the preset stores are
-        /// compared, so presets saved by an older version (fewer values) do not always count as changed.
+        /// compared, so presets saved by an older version (fewer values) do not always count as changed. Type ids differ
+        /// between projects; the type names are compared instead.
         /// </summary>
         private bool HasUnsavedChanges(string presetName)
         {
@@ -3105,12 +3145,49 @@ namespace SmartTags.UI
                 }
 
                 var current = BuildPresetSettings();
-                return stored.Properties().Any(property => !JToken.DeepEquals(property.Value, current[property.Name]));
+                return stored.Properties()
+                    .Where(property => !property.Name.EndsWith("TagTypeId", StringComparison.Ordinal))
+                    .Where(property => !IsMissingTagType(property))
+                    .Any(property => !JToken.DeepEquals(property.Value, current[property.Name]));
             }
             catch (Exception)
             {
                 return false;
             }
+        }
+
+        /// <summary>
+        /// True when the stored value names a tag type the open project does not have and the user did not pick another one.
+        /// That is not a change by the user, and saving it would overwrite the preset.
+        /// </summary>
+        private bool IsMissingTagType(JProperty property)
+        {
+            var isMainType = property.Name == "TagTypeName" || property.Name == "DetailLineItemTypeName";
+            if (!isMainType && !property.Name.EndsWith("TagTypeName", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            var name = property.Value.ToString();
+            if (name.Length == 0 || TagTypes.Concat(_tagTypesByCategory.Values.SelectMany(types => types)).Any(type => type.DisplayName == name))
+            {
+                return false;
+            }
+
+            // The window itself leaves the main type empty, or selects the first one when it opens
+            return !isMainType || TagTypeComboBox.SelectedItem == null || Equals(TagTypeComboBox.SelectedItem, TagTypes.FirstOrDefault());
+        }
+
+        /// <summary>A preset from another project can name a tag type this one does not have. The user has to pick one then.</summary>
+        private void ClearMissingPresetTagType(string tagTypeName)
+        {
+            if (TagTypes.Any(type => type.DisplayName == tagTypeName))
+            {
+                return;
+            }
+
+            TagTypeComboBox.SelectedIndex = -1;
+            ShowNotice($"The preset's tag type \"{tagTypeName}\" is not in this project. Choose a tag type from the list.", NoticeKind.Warning);
         }
 
         private void LoadPreset(string presetName)
@@ -3183,6 +3260,8 @@ namespace SmartTags.UI
                                         break;
                                     }
                                 }
+
+                                ClearMissingPresetTagType(tagTypeName);
                             }
 
                             // Direction tag types chosen by hand override the keyword match
@@ -3281,6 +3360,11 @@ namespace SmartTags.UI
                 if (TryGetBool(presetDict, "SkipIfTagged", out var skipIfTagged))
                 {
                     SkipIfTaggedCheckBox.IsChecked = skipIfTagged;
+                }
+
+                if (TryGetBool(presetDict, "IncludeLinks", out var includeLinks))
+                {
+                    IncludeLinksCheckBox.IsChecked = includeLinks;
                 }
 
                 // Detail Line Annotation
@@ -3494,7 +3578,7 @@ namespace SmartTags.UI
                             return;
                         }
 
-                        if (_detailLineSelectionViewId != null && view.Id != _detailLineSelectionViewId)
+                        if ((_detailLineSelectionViewId != null && view.Id != _detailLineSelectionViewId) || !IsTagOptionsDocument(doc))
                         {
                             _isDetailLineSelectionActive = false;
                             UpdateActiveSelectionButton();
@@ -3661,6 +3745,7 @@ namespace SmartTags.UI
             
             // Active Selection
             preset["SkipIfTagged"] = SkipIfTaggedCheckBox?.IsChecked == true;
+            preset["IncludeLinks"] = IncludeLinksCheckBox?.IsChecked == true;
             
             return JObject.FromObject(preset);
         }

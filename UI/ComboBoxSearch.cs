@@ -59,14 +59,35 @@ namespace SmartTags.UI
 
             box.PreviewKeyDown -= OnSearchKeyDown;
             box.PreviewKeyDown += OnSearchKeyDown;
-            SetText(combo, string.Empty);
+            box.TextChanged -= OnSearchBoxTextChanged;
+            box.TextChanged += OnSearchBoxTextChanged;
+            ClearSearch(combo);
             // Focus after the popup has opened so typing goes straight into the field.
             combo.Dispatcher.BeginInvoke(new Action(() => box.Focus()), DispatcherPriority.Input);
         }
 
         private static void OnDropDownClosed(object sender, EventArgs e)
         {
-            SetText((ComboBox)sender, string.Empty);
+            ClearSearch((ComboBox)sender);
+        }
+
+        /// <summary>
+        /// Clears the field itself and not only <see cref="TextProperty"/>: after a reload with App Loader the binding path in
+        /// the template can resolve to this class in an earlier build, and then the two are not connected.
+        /// </summary>
+        private static void ClearSearch(ComboBox combo)
+        {
+            FindSearchBox(combo)?.SetCurrentValue(TextBox.TextProperty, string.Empty);
+            SetText(combo, string.Empty);
+        }
+
+        private static void OnSearchBoxTextChanged(object sender, TextChangedEventArgs e)
+        {
+            var box = (TextBox)sender;
+            if (box.TemplatedParent is ComboBox combo)
+            {
+                SetText(combo, box.Text);
+            }
         }
 
         private static void OnTextChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)

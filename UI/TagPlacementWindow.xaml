@@ -29,8 +29,8 @@
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
                 <!--  The palette is swapped at runtime by LoadTheme(); styles use DynamicResource  -->
-                <ResourceDictionary Source="pack://application:,,,/SmartTags;component/UI/Themes/DarkTheme.xaml" />
-                <ResourceDictionary Source="pack://application:,,,/SmartTags;component/UI/Themes/SmartTagsStyles.xaml" />
+                <ResourceDictionary Source="Themes/DarkTheme.xaml" />
+                <ResourceDictionary Source="Themes/SmartTagsStyles.xaml" />
             </ResourceDictionary.MergedDictionaries>
 
             <!--  Preset actions that need a chosen preset (delete, export)  -->
@@ -241,6 +241,7 @@
                             AutomationProperties.Name="Tag type"
                             DisplayMemberPath="DisplayName"
                             ItemsSource="{Binding TagTypes}"
+                            SelectionChanged="TagTypeComboBox_SelectionChanged"
                             Style="{StaticResource Input.Combo}" />
 
                         <CheckBox
@@ -250,7 +251,8 @@
                             Margin="0,2,0,8"
                             Content="Include elements from links"
                             IsChecked="False"
-                            Style="{StaticResource Input.Check}" />
+                            Style="{StaticResource Input.Check}"
+                            ToolTip="Also tag elements of the chosen category in loaded Revit links" />
 
                         <!--  Wire only: treat wires as detail lines  -->
                         <CheckBox
@@ -264,7 +266,7 @@
                             Style="{StaticResource Input.Check}"
                             Unchecked="TreatWireAsDetailLine_Changed"
                             Visibility="Collapsed" />
-                        <!--  Wire diagnostic (dev only, hidden by default)  -->
+                        <!--  Wire diagnostic (only shown while a debugger is attached)  -->
                         <Button
                             x:Name="WireDiagnosticButton"
                             Grid.Row="3"
@@ -367,7 +369,7 @@
                                 Margin="6,0,0,0"
                                 Padding="2"
                                 VerticalAlignment="Center"
-                                AutomationProperties.HelpText="Uses a different tag type for each placement direction. Check finds tag types of the chosen category whose type name contains Left, Right, Up or Down."
+                                AutomationProperties.HelpText="Uses a different tag type for each placement direction. Check finds tag types of the chosen category whose type name contains a direction word in English or Estonian."
                                 AutomationProperties.Name="How direction tag override works"
                                 Background="Transparent"
                                 Cursor="Help"
@@ -391,10 +393,10 @@
                                             FontWeight="SemiBold"
                                             Text="Direction tag override" />
                                         <TextBlock Margin="0,0,0,6" Text="Uses a different tag type for each placement direction, for example a tag that reads to the left when tags go left." />
-                                        <TextBlock Margin="0,0,0,6" Text="• Finding types: Check looks through the tag types of the chosen element category. A type is used for a direction when its type name (not the family name) contains Left, Right, Up or Down, in any letter case. The first match wins." />
-                                        <TextBlock Margin="0,0,0,6" Text="• It also runs by itself when the category changes. Pick a different type in any of the four lists to override the match." />
-                                        <TextBlock Margin="0,0,0,6" Text="• Placing: the type for the chosen Placement direction replaces the tag family + type from Tag selection. A direction with no type uses the Tag selection type." />
-                                        <TextBlock Foreground="{DynamicResource Text.Secondary}" Text="Note: the keyword does not narrow the search yet: any type name containing the direction word matches. Short words also match inside longer ones, such as up in Group." />
+                                        <TextBlock Margin="0,0,0,6" Text="• Finding types: Check looks through the tag types of the chosen element category. A type is used for a direction when its type name (not the family name) contains the direction as a whole word, in any letter case: Left, Right, Up, Down, or in Estonian Vasakul, Paremal, Üleval, All." />
+                                        <TextBlock Margin="0,0,0,6" Text="• Several matches: the variant of the chosen tag type comes first (Lock Left for Lock Right), then other types of its family. The keyword narrows the rest by family or type name; a keyword that fits none of them is ignored." />
+                                        <TextBlock Margin="0,0,0,6" Text="• With a keyword set, it also runs by itself when the category or the tag type changes. Pick a different type in any of the four lists to override the match." />
+                                        <TextBlock Text="• Placing: the type for the chosen Placement direction replaces the tag family + type from Tag selection. A direction with no type uses the Tag selection type." />
                                     </StackPanel>
                                 </Border.ToolTip>
                             </Border>
@@ -431,7 +433,7 @@
                             Click="DirectionCheckButton_Click"
                             Content="Check"
                             Style="{StaticResource Button.Secondary}"
-                            ToolTip="Find the Left / Right / Up / Down tag types for this keyword" />
+                            ToolTip="Find the Left / Right / Up / Down tag types for the chosen tag type" />
 
                         <TextBlock
                             Grid.Row="1"
@@ -636,7 +638,8 @@
                             Margin="0,0,0,12"
                             Content="Detect element rotation"
                             IsChecked="False"
-                            Style="{StaticResource Input.Check}" />
+                            Style="{StaticResource Input.Check}"
+                            ToolTip="Turn the placement direction with each element. With the Model orientation the tag turns too; Horizontal and Vertical tags stay as they are." />
 
                         <!--  Anchor: nine points on the tag outline  -->
                         <TextBlock
@@ -811,7 +814,7 @@
                             Checked="CollisionDetectionCheckBox_Toggled"
                             IsChecked="False"
                             Style="{StaticResource Input.Switch}"
-                            ToolTip="Move tags clear of elements and other tags"
+                            ToolTip="Move tags clear of elements and other tags, also those in loaded Revit links"
                             Unchecked="CollisionDetectionCheckBox_Toggled" />
 
                         <TextBlock
@@ -844,7 +847,7 @@
                             Width="120"
                             Margin="0,0,0,8"
                             HorizontalAlignment="Left"
-                            ToolTip="Distance from the element when the tag has no leader">
+                            ToolTip="Smallest distance from the anchor to the tag when the leader length is 0. With a small value the tag goes right next to the element.">
                             <TextBox
                                 x:Name="MinimumOffsetTextBox"
                                 AutomationProperties.Name="Minimum offset in millimetres"
@@ -916,13 +919,13 @@
                                 Click="RetagSelectedButton_Click"
                                 Content="Retag selected"
                                 Style="{StaticResource Button.Secondary}"
-                                ToolTip="Re-place the selected tags with the current settings" />
+                                ToolTip="Give the selected tags, or the tags of the selected elements, the current tag type, position, leader and orientation" />
                             <Button
                                 Margin="4,0,0,0"
                                 Click="NormalizeViewButton_Click"
                                 Content="Normalize view"
                                 Style="{StaticResource Button.Secondary}"
-                                ToolTip="Re-place every tag in the active view with the current settings" />
+                                ToolTip="Give every SmartTags tag in the active view the current position, leader and orientation. Tags moved by hand move too. Tag types only change between the direction variants of the chosen type." />
                         </UniformGrid>
                     </Grid>
                 </Expander>
@@ -938,6 +941,7 @@
             AutomationProperties.Name="Status"
             Visibility="Collapsed">
             <materialDesign:PackIcon
+                x:Name="StatusIcon"
                 Width="15"
                 Height="15"
                 Margin="0,0,8,0"

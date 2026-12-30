@@ -55,6 +55,21 @@ namespace SmartTags.Services
             return _cachedSchema;
         }
 
+        /// <summary>
+        /// Marks a tag placed on a target. The id of a linked element means nothing in this model, so it is not stored.
+        /// The tag is usable without the mark, so a failure does not stop the placement.
+        /// </summary>
+        public static void MarkAsManaged(IndependentTag tag, TagTarget target)
+        {
+            try
+            {
+                SetManagedTag(tag, target.IsLinked ? ElementId.InvalidElementId : target.Element.Id);
+            }
+            catch (Exception)
+            {
+            }
+        }
+
         public static void SetManagedTag(IndependentTag tag, ElementId referencedElementId)
         {
             if (tag == null)

@@ -45,11 +45,11 @@ namespace SmartTags.Services
             double baseAngle,
             bool detectElementRotation,
             bool usingDirectionOverride,
-            Element element,
+            TagTarget target,
             View view,
             XYZ offsetDirection)
         {
-            if (element == null || view == null)
+            if (target == null || view == null)
             {
                 return baseAngle;
             }
@@ -59,7 +59,7 @@ namespace SmartTags.Services
 
             if (detectElementRotation)
             {
-                hasElementRotation = TryGetElementRotationAngle(element, view, out elementAngle);
+                hasElementRotation = TryGetElementRotationAngle(target, view, out elementAngle);
             }
 
             // Decision logic:
@@ -101,7 +101,7 @@ namespace SmartTags.Services
             View view,
             bool detectElementRotation,
             bool usingDirectionOverride,
-            Element element,
+            TagTarget target,
             double baseAngle)
         {
             if (baseDirectionVector == null || view == null)
@@ -119,7 +119,7 @@ namespace SmartTags.Services
 
             if (detectElementRotation)
             {
-                hasElementRotation = TryGetElementRotationAngle(element, view, out var elementAngle);
+                hasElementRotation = TryGetElementRotationAngle(target, view, out var elementAngle);
 
                 if (hasElementRotation)
                 {
@@ -162,14 +162,15 @@ namespace SmartTags.Services
             return rotation.OfVector(vector);
         }
 
-        private static bool TryGetElementRotationAngle(Element element, View view, out double angle)
+        private static bool TryGetElementRotationAngle(TagTarget target, View view, out double angle)
         {
             angle = 0;
-            if (element == null || view == null)
+            if (target == null || view == null)
             {
                 return false;
             }
 
+            var element = target.Element;
             XYZ direction = null;
 
             if (element is FamilyInstance familyInstance)
@@ -205,7 +206,7 @@ namespace SmartTags.Services
                 return false;
             }
 
-            return TryGetSignedAngleInViewPlane(view, direction, out angle);
+            return TryGetSignedAngleInViewPlane(view, target.ToHostDirection(direction), out angle);
         }
 
         private static bool TryGetSignedAngleInViewPlane(View view, XYZ direction, out double angle)
@@ -244,6 +245,23 @@ namespace SmartTags.Services
             var sign = cross.DotProduct(normal) < 0 ? -1.0 : 1.0;
             angle = unsignedAngle * sign;
             return true;
+        }
+
+        /// <summary>The placement direction as a vector in the view plane.</summary>
+        public static XYZ GetDirectionVector(View view, PlacementDirection direction)
+        {
+            switch (direction)
+            {
+                case PlacementDirection.Up:
+                    return view.UpDirection;
+                case PlacementDirection.Down:
+                    return view.UpDirection.Negate();
+                case PlacementDirection.Left:
+                    return view.RightDirection.Negate();
+                case PlacementDirection.Right:
+                default:
+                    return view.RightDirection;
+            }
         }
 
         private static bool TryGetAngleFromDirection(View view, XYZ direction, out double angle)

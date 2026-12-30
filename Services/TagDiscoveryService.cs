@@ -6,77 +6,21 @@ namespace SmartTags.Services
 {
     public static class TagDiscoveryService
     {
-        public static List<IndependentTag> FindTagsReferencingElements(
+        /// <summary>
+        /// SmartTags-managed tags in the view that are selected themselves or tag one of the selected elements.
+        /// </summary>
+        /// <param name="selectedKeys">Selected tags and elements (see <see cref="TagTarget.Key"/>).</param>
+        public static List<IndependentTag> FindTagsForSelection(
             Document doc,
             View view,
-            ICollection<ElementId> elementIds)
+            ICollection<(ElementId LinkId, ElementId ElementId)> selectedKeys)
         {
-            var result = new List<IndependentTag>();
+            var selected = new HashSet<(ElementId LinkId, ElementId ElementId)>(selectedKeys);
 
-            if (doc == null || view == null || elementIds == null || elementIds.Count == 0)
-            {
-                return result;
-            }
-
-            var elementIdSet = new HashSet<ElementId>(elementIds);
-
-            try
-            {
-                var allTagsInView = new FilteredElementCollector(doc, view.Id)
-                    .OfClass(typeof(IndependentTag))
-                    .Cast<IndependentTag>()
-                    .ToList();
-
-                foreach (var tag in allTagsInView)
-                {
-                    try
-                    {
-                        if (!SmartTagMarkerStorage.IsManagedTag(tag))
-                        {
-                            continue;
-                        }
-
-#if NET8_0_OR_GREATER
-                        var taggedIds = tag.GetTaggedElementIds();
-                        if (taggedIds != null && taggedIds.Count > 0)
-                        {
-                            foreach (var linkElementId in taggedIds)
-                            {
-                                var elementId = linkElementId.HostElementId;
-                                if (elementIdSet.Contains(elementId))
-                                {
-                                    result.Add(tag);
-                                    break;
-                                }
-                            }
-                        }
-#else
-                        var references = tag.GetTaggedReferences();
-                        if (references != null && references.Count > 0)
-                        {
-                            foreach (Reference reference in references)
-                            {
-                                if (reference != null && elementIdSet.Contains(reference.ElementId))
-                                {
-                                    result.Add(tag);
-                                    break;
-                                }
-                            }
-                        }
-#endif
-                    }
-                    catch
-                    {
-                        continue;
-                    }
-                }
-            }
-            catch
-            {
-                return result;
-            }
-
-            return result;
+            return FindAllManagedTagsInView(doc, view)
+                .Where(tag => selected.Contains((ElementId.InvalidElementId, tag.Id)) ||
+                              TagTarget.GetTaggedKeys(tag).Any(selected.Contains))
+                .ToList();
         }
 
         public static List<IndependentTag> FindAllManagedTagsInView(Document doc, View view)

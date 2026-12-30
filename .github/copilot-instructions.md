@@ -30,9 +30,8 @@ SmartTags is a Revit add-in for intelligent tag placement with collision detecti
 ### TagCollisionDetector ([Services/TagCollisionDetector.cs](../Services/TagCollisionDetector.cs))
 **Purpose**: Spatial collision detection with performance optimization
 - `SpatialIndex2D`: Uniform grid for O(1) broad-phase filtering
-- `CollectObstaclesExcludingTags()`: Exclude specific tags to prevent self-collision (critical for Retag workflow)
-- `FindValidPosition()`: Radial search with deterministic fallback (never random)
-- `SelectLeastOverlapCandidate()`: When no collision-free position exists, choose minimal overlap
+- `CollectObstacles()`: Tags and obstacle categories in the host and in links; can leave out specific tags (critical for Retag workflow)
+- `FindValidPosition()`: Intended position, then further out on the same side, then radial search, then minimal overlap (never random)
 - Performance: Spatial indexing reduces collision checks by ~90% in dense views
 
 ### TagTypeOrientationResolver ([Services/TagTypeOrientationResolver.cs](../Services/TagTypeOrientationResolver.cs))
@@ -44,7 +43,8 @@ SmartTags is a Revit add-in for intelligent tag placement with collision detecti
 
 ### TagAdjustmentService ([Services/TagAdjustmentService.cs](../Services/TagAdjustmentService.cs))
 **Purpose**: Retag/Normalize workflow with collision avoidance
-- Creates per-tag collision detector instances to prevent self-collision
+- Places existing tags through `TagLayoutService`, like new ones
+- Uses one collision detector per run; the tags to adjust are left out until they are placed
 - Uses `IsSignificantChange()` to filter unnecessary updates
 - Supports user confirmation mode and auto-apply mode
 

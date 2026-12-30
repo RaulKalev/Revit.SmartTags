@@ -22,16 +22,16 @@ namespace SmartTags.Services
         /// Calculate anchor point on element based on selected anchor type.
         /// Works in view-plane coordinates to handle rotated views correctly.
         /// </summary>
-        public static bool TryGetAnchorPoint(Element element, View view, AnchorPoint anchorType, out XYZ anchor)
+        public static bool TryGetAnchorPoint(TagTarget target, View view, AnchorPoint anchorType, out XYZ anchor)
         {
             anchor = null;
-            if (element == null || view == null)
+            if (target == null || view == null)
             {
                 return false;
             }
 
-            // Get element bounding box in view
-            var bbox = element.get_BoundingBox(view);
+            // Get the box around the element as drawn in the view
+            var bbox = target.GetVisibleBox(view);
             if (bbox != null)
             {
                 anchor = CalculateAnchorFromBoundingBox(bbox, view, anchorType);
@@ -39,20 +39,20 @@ namespace SmartTags.Services
             }
 
             // Fallback to location-based anchor for elements without bbox
-            if (element.Location is LocationPoint point)
+            if (target.Element.Location is LocationPoint point)
             {
-                anchor = point.Point;
+                anchor = target.ToHostPoint(point.Point);
                 return true;
             }
 
-            if (element.Location is LocationCurve curve)
+            if (target.Element.Location is LocationCurve curve)
             {
                 var c = curve.Curve;
                 if (c != null)
                 {
                     // For curves, calculate anchor based on curve endpoints
-                    var start = c.GetEndPoint(0);
-                    var end = c.GetEndPoint(1);
+                    var start = target.ToHostPoint(c.GetEndPoint(0));
+                    var end = target.ToHostPoint(c.GetEndPoint(1));
                     anchor = CalculateAnchorFromPoints(start, end, view, anchorType);
                     return true;
                 }

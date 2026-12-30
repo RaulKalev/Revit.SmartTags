@@ -14,10 +14,47 @@ namespace SmartTags.Services
         private SpatialIndex2D _spatialIndex;
         private SpatialIndex2D _newTagsIndex;
 
-        // Estimated tag size for collision checking (conservative estimate)
-        // Made larger to account for tags with values/text
-        private const double EstimatedTagWidthFeet = 2.0;   // ~600mm - conservative for text
-        private const double EstimatedTagHeightFeet = 0.66; // ~200mm - conservative for text height
+        /// <summary>
+        /// Categories a tag must not cover. Only elements that show as objects in a 2D view belong here: floors, roofs
+        /// and ceilings span the whole plan and would leave no free position. Compared by category id, which is the
+        /// same in every Revit language.
+        /// </summary>
+        private static readonly BuiltInCategory[] ObstacleCategories =
+        {
+            BuiltInCategory.OST_Walls,
+            BuiltInCategory.OST_Doors,
+            BuiltInCategory.OST_Windows,
+            BuiltInCategory.OST_Columns,
+            BuiltInCategory.OST_StructuralColumns,
+            BuiltInCategory.OST_StructuralFraming,
+            BuiltInCategory.OST_Furniture,
+            BuiltInCategory.OST_FurnitureSystems,
+            BuiltInCategory.OST_Casework,
+            BuiltInCategory.OST_GenericModel,
+            BuiltInCategory.OST_SpecialityEquipment,
+            BuiltInCategory.OST_DetailComponents,
+            BuiltInCategory.OST_DuctCurves,
+            BuiltInCategory.OST_DuctTerminal,
+            BuiltInCategory.OST_PipeCurves,
+            BuiltInCategory.OST_PlumbingFixtures,
+            BuiltInCategory.OST_Sprinklers,
+            BuiltInCategory.OST_MechanicalEquipment,
+            BuiltInCategory.OST_CableTray,
+            BuiltInCategory.OST_Conduit,
+            BuiltInCategory.OST_ElectricalEquipment,
+            BuiltInCategory.OST_ElectricalFixtures,
+            BuiltInCategory.OST_LightingFixtures,
+            BuiltInCategory.OST_LightingDevices,
+            BuiltInCategory.OST_FireAlarmDevices,
+            BuiltInCategory.OST_DataDevices,
+            BuiltInCategory.OST_SecurityDevices,
+            BuiltInCategory.OST_CommunicationDevices,
+            BuiltInCategory.OST_TelephoneDevices,
+            BuiltInCategory.OST_NurseCallDevices,
+            BuiltInCategory.OST_AudioVisualDevices
+        };
+
+        private const int AngularSamples = 16;
 
         // Performance diagnostics
         private int _collisionChecksPerformed = 0;
@@ -33,583 +70,326 @@ namespace SmartTags.Services
             _newTagsIndex = new SpatialIndex2D(5.0);
         }
 
-        public void CollectObstacles(Document doc, ElementId excludeElementId = null)
-        {
-            CollectObstaclesExcludingTags(doc, null, excludeElementId);
-        }
-
-        public void CollectObstaclesExcludingTags(Document doc, HashSet<ElementId> excludeTagIds, ElementId excludeElementId = null)
+        /// <summary>
+        /// Collects everything visible in the view that a tag must stay clear of: tags, and elements of the obstacle
+        /// categories in the host model and in loaded links.
+        /// </summary>
+        /// <param name="excludeTagIds">Tags that are about to be placed again; they must not block themselves.</param>
+        public void CollectObstacles(Document doc, HashSet<ElementId> excludeTagIds = null)
         {
             _obstacles.Clear();
             _spatialIndex.Clear();
             _collisionChecksPerformed = 0;
             _spatialFilteredChecks = 0;
 
-            if (doc == null || _view == null)
+            if (doc == null)
             {
                 return;
             }
 
-            try
+            var tags = new FilteredElementCollector(doc, _view.Id)
+                .OfClass(typeof(IndependentTag))
+                .Cast<IndependentTag>()
+                .Where(tag => IsVisible(tag) && (excludeTagIds == null || !excludeTagIds.Contains(tag.Id)));
+
+            foreach (var tag in tags)
             {
-                // Collect ONLY tags and specific model categories that would visually block tags in 2D
-                // This whitelist approach prevents 3D elements above/below view plane from causing false collisions
-                
-                // First, collect all tags (these are always relevant)
-                var tags = new FilteredElementCollector(doc, _view.Id)
-                    .OfClass(typeof(IndependentTag))
-                    .Cast<IndependentTag>()
-                    .Where(t => !t.IsHidden(_view))
-                    .Cast<Element>()
-                    .ToList();
-
-                // Then collect specific model element categories that are actually visible in 2D
-                var modelElements = new FilteredElementCollector(doc, _view.Id)
-                    .WhereElementIsNotElementType()
-                    .Where(e =>
-                    {
-                        try
-                        {
-                            if (e is IndependentTag) return false; // Already collected
-                            if (e.IsHidden(_view)) return false;
-                            if (e.Category == null || !e.Category.get_Visible(_view)) return false;
-                            
-                            var catName = e.Category.Name;
-                            
-                            // WHITELIST: Only include categories that would actually block tags in 2D plan/section views
-                            // Add more categories as needed, but be conservative to avoid 3D element pollution
-                            if (catName == "Walls" ||
-                                catName == "Doors" ||
-                                catName == "Windows" ||
-                                catName == "Furniture" ||
-                                catName == "Ducts" ||
-                                catName == "Pipes" ||
-                                catName == "Conduits" ||
-                                catName == "Cable Trays" ||
-                                catName == "Structural Framing" ||
-                                catName == "Structural Columns" ||
-                                catName == "Columns" ||
-                                catName == "Floors" ||
-                                catName == "Roofs" ||
-                                catName == "Ceilings" ||
-                                catName == "Detail Items" ||
-                                catName == "Generic Models" ||
-                                catName == "Casework" ||
-                                catName == "Plumbing Fixtures" ||
-                                catName == "Lighting Fixtures" ||
-                                catName == "Electrical Equipment" ||
-                                catName == "Mechanical Equipment" ||
-                                catName == "Specialty Equipment")
-                            {
-                                var bbox = e.get_BoundingBox(_view);
-                                return bbox != null;
-                            }
-                            
-                            return false;
-                        }
-                        catch
-                        {
-                            return false;
-                        }
-                    })
-                    .ToList();
-
-                var allElements = tags.Concat(modelElements).ToList();
-
-                foreach (var element in allElements)
-                {
-                    try
-                    {
-                        // Skip the element being tagged
-                        if (excludeElementId != null && element.Id == excludeElementId)
-                        {
-                            continue;
-                        }
-
-                        // Skip tags being normalized (to prevent self-collision)
-                        if (excludeTagIds != null && element is IndependentTag && excludeTagIds.Contains(element.Id))
-                        {
-                            continue;
-                        }
-
-                        ObstacleBounds bounds = null;
-
-                        // Get bounds based on element type
-                        if (element is IndependentTag tag)
-                        {
-                            bounds = GetTagBounds(tag);
-                        }
-                        else
-                        {
-                            bounds = GetViewPlaneBounds(element);
-                        }
-
-                        if (bounds != null)
-                        {
-                            _obstacles.Add(bounds);
-                            _spatialIndex.AddObstacle(bounds);
-                        }
-                    }
-                    catch
-                    {
-                        // Skip problematic elements
-                        continue;
-                    }
-                }
+                AddObstacle(GetTagBounds(tag));
             }
-            catch
+
+            var categoryFilter = new ElementMulticategoryFilter(ObstacleCategories);
+            var hostElements = new FilteredElementCollector(doc, _view.Id)
+                .WherePasses(categoryFilter)
+                .WhereElementIsNotElementType()
+                .Where(IsVisible)
+                .Select(TagTarget.FromHost);
+
+            foreach (var target in hostElements.Concat(TagTarget.CollectFromLinks(doc, _view, categoryFilter)))
             {
-                // If obstacle collection fails entirely, continue with empty obstacles list
-                _obstacles.Clear();
-                _spatialIndex.Clear();
+                // Measuring the drawn symbol takes time, so that waits until a tag comes near the element
+                var boxes = GetBounds(target, false);
+                if (boxes.Count == 1)
+                {
+                    boxes[0].MeasureVisible = () => GetBounds(target, true).FirstOrDefault();
+                }
+
+                boxes.ForEach(AddObstacle);
             }
         }
 
-        public XYZ FindValidPosition(XYZ anchor, XYZ intendedHead, out bool foundValidPosition)
+        private bool IsVisible(Element element)
         {
-            foundValidPosition = false;
-
-            if (anchor == null || intendedHead == null || _view == null)
+            try
             {
-                return intendedHead;
+                return !element.IsHidden(_view) && element.Category != null && element.Category.get_Visible(_view);
             }
-
-            // Fast path: check if intended position is already valid
-            if (!HasCollision(intendedHead))
+            catch (Exception)
             {
-                foundValidPosition = true;
-                return intendedHead;
+                return false;
             }
+        }
 
-            // Check view direction is valid
-            var viewDirection = _view.ViewDirection;
-            if (viewDirection == null || viewDirection.GetLength() < 1e-9)
+        private void AddObstacle(ObstacleBounds bounds)
+        {
+            if (bounds != null)
             {
-                return intendedHead;
+                _obstacles.Add(bounds);
+                _spatialIndex.AddObstacle(bounds);
             }
+        }
 
+        /// <summary>
+        /// Finds the head position for a tag: the intended one when it is free, else the closest one on another side of the
+        /// element, else the closest free one around it, else the one that covers the least.
+        /// </summary>
+        /// <param name="tagBox">The tag's box relative to its head, in view-plane coordinates.</param>
+        /// <param name="host">The tagged element; the tag stays clear of it whatever its category.</param>
+        /// <param name="clearance">Smallest distance between the tag and the element for positions other than the intended one.</param>
+        /// <param name="minDistance">Smallest distance from the anchor to the head for those positions.</param>
+        public XYZ FindValidPosition(
+            XYZ anchor,
+            XYZ intendedHead,
+            ObstacleBounds tagBox,
+            TagTarget host,
+            double clearance,
+            double minDistance,
+            out bool foundValidPosition)
+        {
             var right = _view.RightDirection;
             var up = _view.UpDirection;
+            var offset = intendedHead - anchor;
+            var offsetX = offset.DotProduct(right);
+            var offsetY = offset.DotProduct(up);
+            var distance = Math.Sqrt(offsetX * offsetX + offsetY * offsetY);
 
-            if (right == null || up == null || right.GetLength() < 1e-9 || up.GetLength() < 1e-9)
+            var minRadius = Math.Max(distance, 0.5);
+            var maxRadius = Math.Max(5.0, minRadius * 3.0);
+            var radiusStep = Math.Max(0.1, _view.Scale / 300.0); // about 1 mm on paper
+
+            var search = new PositionSearch(
+                this,
+                tagBox.Offset(anchor.DotProduct(right), anchor.DotProduct(up)),
+                anchor.DotProduct(right),
+                anchor.DotProduct(up),
+                GetBounds(host, true),
+                2.0 * maxRadius);
+
+            foundValidPosition = true;
+            if (search.IsFree(offsetX, offsetY))
             {
                 return intendedHead;
             }
 
-            // Calculate search parameters
-            var offset = (intendedHead - anchor).GetLength();
-            var initialRadius = offset > 1e-9 ? offset : 0.5; // 6 inches minimum
-            var maxRadius = Math.Max(5.0, initialRadius * 3.0); // feet
-            var radiusStep = Math.Max(0.1, _view.Scale / 120.0); // scale-dependent step
-            var angularSamples = 16;
-
-            XYZ bestCandidate = intendedHead;
-            double bestDistance = double.MaxValue;
-
-            // Radial search
-            for (double radius = initialRadius; radius <= maxRadius; radius += radiusStep)
+            if (distance > 1e-9)
             {
-                for (int i = 0; i < angularSamples; i++)
+                var directionX = offsetX / distance;
+                var directionY = offsetY / distance;
+
+                // Only the tagged element in the way: move on in the chosen direction rather than to another side
+                var push = search.GetDistanceToClearHost(offsetX, offsetY, directionX, directionY, GetClearance(clearance));
+                if (push > 0 && push <= minRadius && search.IsFree(offsetX + directionX * push, offsetY + directionY * push))
                 {
-                    double angle = (2.0 * Math.PI * i) / angularSamples;
+                    return ToHead(offsetX + directionX * push, offsetY + directionY * push);
+                }
 
-                    // Compute candidate position in view plane
-                    var offsetInViewPlane = right.Multiply(radius * Math.Cos(angle))
-                        .Add(up.Multiply(radius * Math.Sin(angle)));
-                    var candidate = anchor + offsetInViewPlane;
-
-                    // Check collision
-                    if (!HasCollision(candidate))
+                // Then the opposite side and the two sides in between, each as close to the element as the chosen one
+                foreach (var side in new[] { (-directionX, -directionY), (-directionY, directionX), (directionY, -directionX) })
+                {
+                    var reach = GetReach(side.Item1, side.Item2);
+                    if (search.IsFree(side.Item1 * reach, side.Item2 * reach))
                     {
-                        // Calculate distance from intended position
-                        var distance = (candidate - intendedHead).GetLength();
+                        return ToHead(side.Item1 * reach, side.Item2 * reach);
+                    }
+                }
+            }
 
-                        if (distance < bestDistance)
+            XYZ closest = null;
+            var closestDistance = double.MaxValue;
+            var leastCovering = intendedHead;
+            var leastOverlap = search.GetOverlapArea(offsetX, offsetY);
+            var leastOverlapDistance = 0.0;
+
+            // Rings around the element, starting where the tag just clears it in each direction
+            var reaches = Enumerable.Range(0, AngularSamples)
+                .Select(i => GetReach(Math.Cos(2.0 * Math.PI * i / AngularSamples), Math.Sin(2.0 * Math.PI * i / AngularSamples)))
+                .ToList();
+
+            for (double extra = 0; extra <= maxRadius - minRadius; extra += radiusStep)
+            {
+                for (int i = 0; i < AngularSamples; i++)
+                {
+                    var angle = 2.0 * Math.PI * i / AngularSamples;
+                    var x = (reaches[i] + extra) * Math.Cos(angle);
+                    var y = (reaches[i] + extra) * Math.Sin(angle);
+                    var fromIntended = Math.Sqrt((x - offsetX) * (x - offsetX) + (y - offsetY) * (y - offsetY));
+
+                    if (search.IsFree(x, y))
+                    {
+                        if (fromIntended < closestDistance)
                         {
-                            bestDistance = distance;
-                            bestCandidate = candidate;
-                            foundValidPosition = true;
+                            closestDistance = fromIntended;
+                            closest = ToHead(x, y);
+                        }
+                    }
+                    else if (closest == null)
+                    {
+                        var overlap = search.GetOverlapArea(x, y);
+                        if (overlap < leastOverlap - 1e-9 ||
+                            (overlap < leastOverlap + 1e-9 && fromIntended < leastOverlapDistance))
+                        {
+                            leastOverlap = overlap;
+                            leastOverlapDistance = fromIntended;
+                            leastCovering = ToHead(x, y);
                         }
                     }
                 }
 
-                // Early exit if we found a good position
-                if (foundValidPosition && bestDistance < radiusStep * 2)
+                // A tag belongs next to its element: the next ring is only for when this one is full
+                if (closest != null)
                 {
                     break;
                 }
             }
 
-            return bestCandidate;
-        }
+            foundValidPosition = closest != null;
+            return closest ?? leastCovering;
 
-        public void AddNewTag(IndependentTag tag)
-        {
-            if (tag == null)
+            double GetReach(double directionX, double directionY)
             {
-                return;
+                return Math.Max(minDistance, search.GetDistanceToClearHost(0, 0, directionX, directionY, GetClearance(clearance)));
             }
 
+            XYZ ToHead(double x, double y)
+            {
+                return intendedHead + right.Multiply(x - offsetX) + up.Multiply(y - offsetY);
+            }
+        }
+
+        /// <summary>
+        /// How far from the anchor the head has to be in a direction for the tag to stay clear of the tagged element.
+        /// </summary>
+        /// <param name="tagBox">The tag's box relative to its head, in view-plane coordinates.</param>
+        public double GetDistanceToClear(XYZ anchor, XYZ direction, ObstacleBounds tagBox, TagTarget host, double clearance)
+        {
+            var anchorX = anchor.DotProduct(_view.RightDirection);
+            var anchorY = anchor.DotProduct(_view.UpDirection);
+            var search = new PositionSearch(this, tagBox.Offset(anchorX, anchorY), anchorX, anchorY, GetBounds(host, true), double.MaxValue);
+            return search.GetDistanceToClearHost(
+                0, 0, direction.DotProduct(_view.RightDirection), direction.DotProduct(_view.UpDirection), GetClearance(clearance));
+        }
+
+        // Overlaps counts the gap on both boxes; the small extra keeps the result just clear of the limit
+        private double GetClearance(double clearance)
+        {
+            return Math.Max(clearance, 2.0 * _gapInFeet) + 1e-6;
+        }
+
+        /// <summary>Tracks a tag placed in this run, so that the next ones stay clear of it.</summary>
+        public void AddNewTag(ObstacleBounds bounds)
+        {
+            if (bounds != null)
+            {
+                _newlyCreatedTags.Add(bounds);
+                _newTagsIndex.AddObstacle(bounds);
+            }
+        }
+
+        /// <summary>
+        /// View-plane bounds of an element. A straight element at an angle to the view gives several boxes along its
+        /// length: one box around a diagonal wall would block the rooms on both sides of it.
+        /// </summary>
+        /// <param name="visibleOnly">Measures what the view draws of the element instead of its larger bounding box.</param>
+        private List<ObstacleBounds> GetBounds(TagTarget target, bool visibleOnly)
+        {
             try
             {
-                var bounds = GetTagBounds(tag);
-                if (bounds != null)
+                var bounds = GetViewPlaneBounds(visibleOnly ? target.GetVisibleBox(_view) : target.GetBoundingBox(_view));
+                if (bounds == null)
                 {
-                    _newlyCreatedTags.Add(bounds);
-                    _newTagsIndex.AddObstacle(bounds);
-                    System.Diagnostics.Debug.WriteLine($"[Collision] Added new tag to tracker. Total new tags: {_newlyCreatedTags.Count}");
+                    return new List<ObstacleBounds>();
                 }
-                else
+
+                if ((target.Element.Location as LocationCurve)?.Curve is Line line && line.IsBound)
                 {
-                    System.Diagnostics.Debug.WriteLine($"[Collision] WARNING: Could not get bounds for new tag!");
+                    var start = target.ToHostPoint(line.GetEndPoint(0));
+                    var end = target.ToHostPoint(line.GetEndPoint(1));
+                    return bounds.SplitAlong(
+                        start.DotProduct(_view.RightDirection),
+                        start.DotProduct(_view.UpDirection),
+                        end.DotProduct(_view.RightDirection),
+                        end.DotProduct(_view.UpDirection));
                 }
+
+                return new List<ObstacleBounds> { bounds };
             }
-            catch
+            catch (Exception)
             {
-                // Skip if we can't get bounds
+                // Elements without usable geometry do not block tags
+                return new List<ObstacleBounds>();
             }
         }
 
-        public bool HasCollisionWithActualBounds(IndependentTag tag, out ObstacleBounds actualBounds)
+        private ObstacleBounds GetViewPlaneBounds(BoundingBoxXYZ bbox)
         {
-            actualBounds = null;
-
-            if (tag == null)
-            {
-                return false;
-            }
-
-            try
-            {
-                actualBounds = GetTagBounds(tag);
-                if (actualBounds == null)
-                {
-                    return false;
-                }
-
-                // Check against original obstacles
-                foreach (var obstacle in _obstacles)
-                {
-                    if (actualBounds.Overlaps(obstacle, _gapInFeet))
-                    {
-                        return true;
-                    }
-                }
-
-                // Check against newly created tags (excluding this one)
-                foreach (var obstacle in _newlyCreatedTags)
-                {
-                    if (actualBounds.Overlaps(obstacle, _gapInFeet))
-                    {
-                        return true;
-                    }
-                }
-
-                return false;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        public XYZ FindValidPositionWithActualSize(XYZ anchor, XYZ intendedHead, ObstacleBounds actualTagBounds, out bool foundValidPosition, double minDistanceFromAnchor = 0.0)
-        {
-            foundValidPosition = false;
-
-            if (anchor == null || intendedHead == null || actualTagBounds == null || _view == null)
-            {
-                return intendedHead;
-            }
-
-            // Check view direction is valid
-            var viewDirection = _view.ViewDirection;
-            if (viewDirection == null || viewDirection.GetLength() < 1e-9)
-            {
-                return intendedHead;
-            }
-
-            var right = _view.RightDirection;
-            var up = _view.UpDirection;
-
-            if (right == null || up == null || right.GetLength() < 1e-9 || up.GetLength() < 1e-9)
-            {
-                return intendedHead;
-            }
-
-            // Calculate search parameters
-            var offset = (intendedHead - anchor).GetLength();
-            var initialRadius = Math.Max(offset, Math.Max(minDistanceFromAnchor, 0.5));
-            var maxRadius = Math.Max(5.0, initialRadius * 3.0);
-            var radiusStep = Math.Max(0.1, _view.Scale / 120.0);
-            var angularSamples = 16;
-
-            XYZ bestCandidate = intendedHead;
-            double bestDistance = double.MaxValue;
-
-            // Get actual tag dimensions
-            double tagWidth = actualTagBounds.MaxX - actualTagBounds.MinX;
-            double tagHeight = actualTagBounds.MaxY - actualTagBounds.MinY;
-            double halfWidth = tagWidth / 2.0;
-            double halfHeight = tagHeight / 2.0;
-
-            // Radial search with actual tag size
-            for (double radius = initialRadius; radius <= maxRadius; radius += radiusStep)
-            {
-                for (int i = 0; i < angularSamples; i++)
-                {
-                    double angle = (2.0 * Math.PI * i) / angularSamples;
-
-                    var offsetInViewPlane = right.Multiply(radius * Math.Cos(angle))
-                        .Add(up.Multiply(radius * Math.Sin(angle)));
-                    var candidate = anchor + offsetInViewPlane;
-
-                    // Create bounds at candidate position with actual tag size
-                    double centerX = candidate.DotProduct(right);
-                    double centerY = candidate.DotProduct(up);
-
-                    var candidateBounds = new ObstacleBounds(
-                        centerX - halfWidth,
-                        centerX + halfWidth,
-                        centerY - halfHeight,
-                        centerY + halfHeight
-                    );
-
-                    // Use spatial index for broad-phase filtering
-                    var nearbyObstacles = _spatialIndex.GetNearbyObstacles(candidateBounds);
-                    _spatialFilteredChecks += nearbyObstacles.Count;
-
-                    bool hasCollision = false;
-                    foreach (var obstacle in nearbyObstacles)
-                    {
-                        _collisionChecksPerformed++;
-                        if (candidateBounds.Overlaps(obstacle, _gapInFeet))
-                        {
-                            hasCollision = true;
-                            break;
-                        }
-                    }
-
-                    if (!hasCollision)
-                    {
-                        var nearbyNewTags = _newTagsIndex.GetNearbyObstacles(candidateBounds);
-                        foreach (var obstacle in nearbyNewTags)
-                        {
-                            _collisionChecksPerformed++;
-                            if (candidateBounds.Overlaps(obstacle, _gapInFeet))
-                            {
-                                hasCollision = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    if (!hasCollision)
-                    {
-                        var distance = (candidate - intendedHead).GetLength();
-                        if (distance < bestDistance)
-                        {
-                            bestDistance = distance;
-                            bestCandidate = candidate;
-                            foundValidPosition = true;
-                        }
-                    }
-                }
-
-                // Early exit if we found a good position
-                if (foundValidPosition && bestDistance < radiusStep * 2)
-                {
-                    break;
-                }
-            }
-
-            // Fallback strategy when no valid position found
-            if (!foundValidPosition)
-            {
-                System.Diagnostics.Debug.WriteLine("[SmartTags] No collision-free position found, using fallback strategy");
-
-                // Try least-overlap candidate as last resort
-                bestCandidate = SelectLeastOverlapCandidate(anchor, actualTagBounds, initialRadius, maxRadius);
-            }
-
-            return bestCandidate;
-        }
-
-        public bool HasCollisionAtPosition(XYZ position)
-        {
-            return HasCollision(position);
-        }
-
-        private bool HasCollision(XYZ position)
-        {
-            if (position == null)
-            {
-                return false;
-            }
-
-            // Create estimated tag bounds around the head position
-            var tagBounds = CreateEstimatedTagBounds(position);
-            if (tagBounds == null)
-            {
-                return false;
-            }
-
-            // Use spatial index for broad-phase filtering
-            var nearbyObstacles = _spatialIndex.GetNearbyObstacles(tagBounds);
-            _spatialFilteredChecks += nearbyObstacles.Count;
-
-            foreach (var obstacle in nearbyObstacles)
-            {
-                _collisionChecksPerformed++;
-                if (tagBounds.Overlaps(obstacle, _gapInFeet))
-                {
-                    System.Diagnostics.Debug.WriteLine($"[Collision] Found overlap with obstacle at estimated position");
-                    return true;
-                }
-            }
-
-            // Check against newly created tags (usually small list, spatial index optional)
-            var nearbyNewTags = _newTagsIndex.GetNearbyObstacles(tagBounds);
-            System.Diagnostics.Debug.WriteLine($"[Collision] Checking {nearbyNewTags.Count} nearby new tags");
-            foreach (var obstacle in nearbyNewTags)
-            {
-                _collisionChecksPerformed++;
-                if (tagBounds.Overlaps(obstacle, _gapInFeet))
-                {
-                    System.Diagnostics.Debug.WriteLine($"[Collision] Found overlap with NEW TAG at estimated position");
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        private ObstacleBounds CreateEstimatedTagBounds(XYZ headPosition)
-        {
-            if (headPosition == null || _view == null)
-            {
-                return null;
-            }
-
-            var right = _view.RightDirection;
-            var up = _view.UpDirection;
-
-            if (right == null || up == null || right.GetLength() < 1e-9 || up.GetLength() < 1e-9)
-            {
-                return null;
-            }
-
-            // Project head position to 2D
-            double centerX = headPosition.DotProduct(right);
-            double centerY = headPosition.DotProduct(up);
-
-            // Create bounds with estimated tag size
-            double halfWidth = EstimatedTagWidthFeet / 2.0;
-            double halfHeight = EstimatedTagHeightFeet / 2.0;
-
-            return new ObstacleBounds(
-                centerX - halfWidth,
-                centerX + halfWidth,
-                centerY - halfHeight,
-                centerY + halfHeight
-            );
-        }
-
-        private ObstacleBounds GetViewPlaneBounds(Element element)
-        {
-            if (element == null || _view == null)
-            {
-                return null;
-            }
-
-            var bbox = element.get_BoundingBox(_view);
             if (bbox == null)
             {
                 return null;
             }
 
-            var right = _view.RightDirection;
-            var up = _view.UpDirection;
+            var corners = TagTarget.GetCorners(bbox).ToList();
+            var xs = corners.Select(corner => corner.DotProduct(_view.RightDirection)).ToList();
+            var ys = corners.Select(corner => corner.DotProduct(_view.UpDirection)).ToList();
 
-            if (right == null || up == null || right.GetLength() < 1e-9 || up.GetLength() < 1e-9)
-            {
-                return null;
-            }
-
-            // Get 8 corners of 3D bounding box
-            var corners = new List<XYZ>
-            {
-                bbox.Min,
-                bbox.Max,
-                new XYZ(bbox.Min.X, bbox.Min.Y, bbox.Max.Z),
-                new XYZ(bbox.Min.X, bbox.Max.Y, bbox.Min.Z),
-                new XYZ(bbox.Max.X, bbox.Min.Y, bbox.Min.Z),
-                new XYZ(bbox.Min.X, bbox.Max.Y, bbox.Max.Z),
-                new XYZ(bbox.Max.X, bbox.Min.Y, bbox.Max.Z),
-                new XYZ(bbox.Max.X, bbox.Max.Y, bbox.Min.Z)
-            };
-
-            // Project all corners to 2D and find min/max
-            double minX = double.MaxValue;
-            double maxX = double.MinValue;
-            double minY = double.MaxValue;
-            double maxY = double.MinValue;
-
-            foreach (var corner in corners)
-            {
-                double x = corner.DotProduct(right);
-                double y = corner.DotProduct(up);
-
-                minX = Math.Min(minX, x);
-                maxX = Math.Max(maxX, x);
-                minY = Math.Min(minY, y);
-                maxY = Math.Max(maxY, y);
-            }
-
-            return new ObstacleBounds(minX, maxX, minY, maxY);
+            return new ObstacleBounds(xs.Min(), xs.Max(), ys.Min(), ys.Max());
         }
 
-        private ObstacleBounds GetTagBounds(IndependentTag tag)
+        /// <summary>
+        /// View-plane bounds of a tag as it is now, including its leader when it has one. A tag without a leader that shows
+        /// its text in a frame gives the frame.
+        /// </summary>
+        public ObstacleBounds GetTagBounds(IndependentTag tag)
         {
-            if (tag == null || _view == null)
-            {
-                return null;
-            }
-
             try
             {
-                var bbox = tag.get_BoundingBox(_view);
-                if (bbox != null)
+                var bounds = GetViewPlaneBounds(tag.get_BoundingBox(_view));
+                if (bounds != null)
                 {
-                    return GetViewPlaneBounds(tag);
+                    return (tag.HasLeader ? null : GetFrameBounds(tag, bounds)) ?? bounds;
                 }
 
-                // Fallback: use tag head position with small buffer
-                var head = tag.TagHeadPosition;
-                if (head == null)
-                {
-                    return null;
-                }
-
-                var right = _view.RightDirection;
-                var up = _view.UpDirection;
-
-                if (right == null || up == null || right.GetLength() < 1e-9 || up.GetLength() < 1e-9)
-                {
-                    return null;
-                }
-
-                double x = head.DotProduct(right);
-                double y = head.DotProduct(up);
-
-                // Small buffer (0.1 feet = ~30mm)
-                double buffer = 0.1;
-                return new ObstacleBounds(x - buffer, x + buffer, y - buffer, y + buffer);
+                // Fallback: tag head position with a small buffer (0.1 feet = ~30mm)
+                const double buffer = 0.1;
+                return new ObstacleBounds(-buffer, buffer, -buffer, buffer).Offset(
+                    tag.TagHeadPosition.DotProduct(_view.RightDirection),
+                    tag.TagHeadPosition.DotProduct(_view.UpDirection));
             }
-            catch
+            catch (Exception)
             {
                 return null;
             }
+        }
+
+        /// <summary>The frame of a tag where it is now; null when it has none or the frame does not match the tag.</summary>
+        private ObstacleBounds GetFrameBounds(IndependentTag tag, ObstacleBounds tagBounds)
+        {
+            var frame = TagFrameService.GetFrame(tag.Document, tag.GetTypeId());
+            if (frame == null)
+            {
+                return null;
+            }
+
+            var angle = tag.TagOrientation == TagOrientation.Vertical
+                ? Math.PI / 2.0
+                : tag.TagOrientation == TagOrientation.AnyModelDirection ? tag.RotationAngle : 0.0;
+            var head = tag.TagHeadPosition;
+            var bounds = frame.Transform(Math.Max(1, _view.Scale), angle).Offset(
+                head.DotProduct(_view.RightDirection),
+                head.DotProduct(_view.UpDirection));
+
+            const double tolerance = 0.01;
+            var isInside = bounds.MinX > tagBounds.MinX - tolerance && bounds.MaxX < tagBounds.MaxX + tolerance &&
+                           bounds.MinY > tagBounds.MinY - tolerance && bounds.MaxY < tagBounds.MaxY + tolerance;
+            return isInside ? bounds : null;
         }
 
         private static double MillimetersToFeet(double mm)
@@ -635,91 +415,103 @@ namespace SmartTags.Services
         }
 
         /// <summary>
-        /// Select candidate with least overlap when no collision-free position exists
+        /// One tag looking for a place. Positions are offsets from the anchor in view-plane coordinates.
         /// </summary>
-        private XYZ SelectLeastOverlapCandidate(XYZ anchor, ObstacleBounds tagBounds, double minDistance, double maxRadius)
+        private sealed class PositionSearch
         {
-            if (anchor == null || tagBounds == null || _view == null)
+            private readonly TagCollisionDetector _detector;
+            private readonly ObstacleBounds _boxAtAnchor;
+            private readonly double _anchorX;
+            private readonly double _anchorY;
+            private readonly double _areaSize;
+            private readonly List<ObstacleBounds> _host;
+
+            public PositionSearch(TagCollisionDetector detector, ObstacleBounds boxAtAnchor, double anchorX, double anchorY,
+                IEnumerable<ObstacleBounds> host, double areaSize)
             {
-                return anchor;
+                _detector = detector;
+                _boxAtAnchor = boxAtAnchor;
+                _anchorX = anchorX;
+                _anchorY = anchorY;
+                _areaSize = areaSize;
+                _host = host.Where(bounds => !IsSurroundingArea(bounds)).ToList();
             }
 
-            var right = _view.RightDirection;
-            var up = _view.UpDirection;
-
-            if (right == null || up == null || right.GetLength() < 1e-9 || up.GetLength() < 1e-9)
+            public bool IsFree(double x, double y)
             {
-                return anchor;
-            }
-
-            double tagWidth = tagBounds.MaxX - tagBounds.MinX;
-            double tagHeight = tagBounds.MaxY - tagBounds.MinY;
-            double halfWidth = tagWidth / 2.0;
-            double halfHeight = tagHeight / 2.0;
-
-            var radiusStep = Math.Max(0.1, _view.Scale / 120.0);
-            var angularSamples = 16;
-
-            XYZ bestCandidate = anchor + right.Multiply(minDistance);
-            double leastOverlap = double.MaxValue;
-
-            for (double radius = minDistance; radius <= maxRadius; radius += radiusStep)
-            {
-                for (int i = 0; i < angularSamples; i++)
+                var box = _boxAtAnchor.Offset(x, y);
+                foreach (var obstacle in GetNearby(box))
                 {
-                    double angle = (2.0 * Math.PI * i) / angularSamples;
-
-                    var offsetInViewPlane = right.Multiply(radius * Math.Cos(angle))
-                        .Add(up.Multiply(radius * Math.Sin(angle)));
-                    var candidate = anchor + offsetInViewPlane;
-
-                    double centerX = candidate.DotProduct(right);
-                    double centerY = candidate.DotProduct(up);
-
-                    var candidateBounds = new ObstacleBounds(
-                        centerX - halfWidth,
-                        centerX + halfWidth,
-                        centerY - halfHeight,
-                        centerY + halfHeight
-                    );
-
-                    // Calculate total overlap area with all obstacles
-                    double totalOverlap = 0;
-                    var nearbyObstacles = _spatialIndex.GetNearbyObstacles(candidateBounds);
-
-                    foreach (var obstacle in nearbyObstacles)
+                    _detector._collisionChecksPerformed++;
+                    if (box.Overlaps(obstacle, _detector._gapInFeet))
                     {
-                        totalOverlap += ComputeOverlapArea(candidateBounds, obstacle);
-                    }
-
-                    var nearbyNewTags = _newTagsIndex.GetNearbyObstacles(candidateBounds);
-                    foreach (var obstacle in nearbyNewTags)
-                    {
-                        totalOverlap += ComputeOverlapArea(candidateBounds, obstacle);
-                    }
-
-                    if (totalOverlap < leastOverlap)
-                    {
-                        leastOverlap = totalOverlap;
-                        bestCandidate = candidate;
-
-                        // Perfect candidate found
-                        if (totalOverlap < 1e-9)
-                        {
-                            return bestCandidate;
-                        }
+                        return false;
                     }
                 }
+
+                return true;
             }
 
-            // Log warning if we had to accept overlap
-            if (leastOverlap > 1e-9)
+            public double GetOverlapArea(double x, double y)
             {
-                System.Diagnostics.Debug.WriteLine(
-                    $"[SmartTags] Warning: No collision-free position found. Using least-overlap candidate with {leastOverlap:F3} sq ft overlap.");
+                var box = _boxAtAnchor.Offset(x, y);
+                return GetNearby(box).Sum(obstacle => ComputeOverlapArea(box, obstacle));
             }
 
-            return bestCandidate;
+            /// <summary>How far the tag must move in a direction to be clear of its host.</summary>
+            public double GetDistanceToClearHost(double x, double y, double directionX, double directionY, double clearance)
+            {
+                // Every step passes the box that is in the way, and none comes back
+                var distance = 0.0;
+                foreach (var _ in _host)
+                {
+                    var box = _boxAtAnchor.Offset(x + directionX * distance, y + directionY * distance);
+                    var blocking = _host.FirstOrDefault(bounds => box.Overlaps(bounds, (clearance - 1e-9) / 2.0));
+                    if (blocking == null)
+                    {
+                        break;
+                    }
+
+                    distance += Math.Min(
+                        GetDistanceToClear(directionX, box.MinX, box.MaxX, blocking.MinX - clearance, blocking.MaxX + clearance),
+                        GetDistanceToClear(directionY, box.MinY, box.MaxY, blocking.MinY - clearance, blocking.MaxY + clearance));
+                }
+
+                return distance;
+            }
+
+            private static double GetDistanceToClear(double direction, double min, double max, double blockedMin, double blockedMax)
+            {
+                if (direction > 1e-6)
+                {
+                    return (blockedMax - min) / direction;
+                }
+
+                return direction < -1e-6 ? (max - blockedMin) / -direction : double.MaxValue;
+            }
+
+            private IEnumerable<ObstacleBounds> GetNearby(ObstacleBounds box)
+            {
+                var obstacles = _detector._spatialIndex.GetNearbyObstacles(box);
+                _detector._spatialFilteredChecks += obstacles.Count;
+
+                return obstacles
+                    .Where(obstacle => box.Overlaps(obstacle, _detector._gapInFeet))
+                    .Select(obstacle => obstacle.Visible)
+                    .Where(obstacle => !IsSurroundingArea(obstacle))
+                    .Concat(_detector._newTagsIndex.GetNearbyObstacles(box))
+                    .Concat(_host);
+            }
+
+            /// <summary>
+            /// The tagged element stands inside something larger than the whole search range, such as a coverage circle
+            /// or a big platform. No position avoids it, so it must not count.
+            /// </summary>
+            private bool IsSurroundingArea(ObstacleBounds bounds)
+            {
+                return bounds.MaxX - bounds.MinX > _areaSize && bounds.MaxY - bounds.MinY > _areaSize &&
+                       bounds.MinX < _anchorX && bounds.MaxX > _anchorX && bounds.MinY < _anchorY && bounds.MaxY > _anchorY;
+            }
         }
 
         /// <summary>
@@ -738,6 +530,14 @@ namespace SmartTags.Services
 
         public class ObstacleBounds
         {
+            private ObstacleBounds _visible;
+
+            /// <summary>Measures the visible part of the obstacle; null when these bounds are all there is.</summary>
+            public Func<ObstacleBounds> MeasureVisible { get; set; }
+
+            /// <summary>What the view draws within these bounds, measured on first use.</summary>
+            public ObstacleBounds Visible => _visible ?? (_visible = MeasureVisible?.Invoke() ?? this);
+
             public double MinX { get; }
             public double MaxX { get; }
             public double MinY { get; }
@@ -751,27 +551,69 @@ namespace SmartTags.Services
                 MaxY = maxY;
             }
 
-            public bool Overlaps(XYZ point, View view, double gapInFeet)
+            public ObstacleBounds Offset(double x, double y)
             {
-                if (point == null || view == null)
+                return new ObstacleBounds(MinX + x, MaxX + x, MinY + y, MaxY + y);
+            }
+
+            /// <summary>The box around this one after scaling and rotating it about the origin.</summary>
+            public ObstacleBounds Transform(double scale, double angle)
+            {
+                var cos = scale * Math.Cos(angle);
+                var sin = scale * Math.Sin(angle);
+                var xs = new[] { MinX * cos - MinY * sin, MinX * cos - MaxY * sin, MaxX * cos - MinY * sin, MaxX * cos - MaxY * sin };
+                var ys = new[] { MinX * sin + MinY * cos, MinX * sin + MaxY * cos, MaxX * sin + MinY * cos, MaxX * sin + MaxY * cos };
+                return new ObstacleBounds(xs.Min(), xs.Max(), ys.Min(), ys.Max());
+            }
+
+            /// <summary>The same box, enlarged to include a point.</summary>
+            public ObstacleBounds Include(double x, double y)
+            {
+                return new ObstacleBounds(Math.Min(MinX, x), Math.Max(MaxX, x), Math.Min(MinY, y), Math.Max(MaxY, y));
+            }
+
+            /// <summary>
+            /// Boxes along a straight element with these bounds and this location line. The element's thickness follows
+            /// from how much larger the bounds are than the line.
+            /// </summary>
+            public List<ObstacleBounds> SplitAlong(double startX, double startY, double endX, double endY)
+            {
+                var lengthX = Math.Abs(endX - startX);
+                var lengthY = Math.Abs(endY - startY);
+                var length = Math.Sqrt(lengthX * lengthX + lengthY * lengthY);
+                if (lengthX < 1.0 || lengthY < 1.0)
                 {
-                    return false;
+                    return new List<ObstacleBounds> { this };
                 }
 
-                var right = view.RightDirection;
-                var up = view.UpDirection;
+                // For a line at angle a: width = lengthX + thickness * sin(a), height = lengthY + thickness * cos(a).
+                // Both give the same thickness, except where joins extend the element; the smaller one is closer then.
+                var thickness = Math.Max(0.0, Math.Min(
+                    (MaxX - MinX - lengthX) * length / lengthY,
+                    (MaxY - MinY - lengthY) * length / lengthX));
+                var paddingX = thickness * lengthY / length / 2.0;
+                var paddingY = thickness * lengthX / length / 2.0;
 
-                if (right == null || up == null || right.GetLength() < 1e-9 || up.GetLength() < 1e-9)
+                // The location line of a wall can run along its face: use the middle of the bounds instead
+                var shiftX = (MinX + MaxX - startX - endX) / 2.0;
+                var shiftY = (MinY + MaxY - startY - endY) / 2.0;
+
+                var count = (int)Math.Min(200, Math.Ceiling(length / Math.Max(1.0, thickness)));
+                var boxes = new List<ObstacleBounds>(count);
+                for (int i = 0; i < count; i++)
                 {
-                    return false;
+                    var fromX = startX + (endX - startX) * i / count;
+                    var fromY = startY + (endY - startY) * i / count;
+                    var toX = startX + (endX - startX) * (i + 1) / count;
+                    var toY = startY + (endY - startY) * (i + 1) / count;
+                    boxes.Add(new ObstacleBounds(
+                        Math.Min(fromX, toX) - paddingX,
+                        Math.Max(fromX, toX) + paddingX,
+                        Math.Min(fromY, toY) - paddingY,
+                        Math.Max(fromY, toY) + paddingY).Offset(shiftX, shiftY));
                 }
 
-                double x = point.DotProduct(right);
-                double y = point.DotProduct(up);
-
-                // Check if point is within bounds + gap
-                return x >= MinX - gapInFeet && x <= MaxX + gapInFeet &&
-                       y >= MinY - gapInFeet && y <= MaxY + gapInFeet;
+                return boxes;
             }
 
             public bool Overlaps(ObstacleBounds other, double gapInFeet)
