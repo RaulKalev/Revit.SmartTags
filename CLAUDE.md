@@ -23,7 +23,7 @@ SmartTags is a Revit add-in that assists with intelligent tag placement and conf
   - Deterministic placement (never random)
 - **Dynamic Safe Distance Calculation**: Element-size-aware minimum offset to prevent tags on host elements
 - **Retag/Normalize Workflow**: Batch update existing tags with user confirmation option
-  - Excludes each tag from self-collision while still avoiding other tags
+  - Excludes the tags being adjusted from the obstacles; each one counts again from its new place
 - **Direction Parameter Auto-Loading**: Automatic detection and application of direction-based tag types
 - **Skip Already Tagged**: Option to avoid duplicate tags in Active Selection mode
 - **Separated Tag Type & Orientation Logic**: Clear separation between tag type selection and rotation/orientation
@@ -62,18 +62,23 @@ SmartTags is a Revit add-in that assists with intelligent tag placement and conf
 - All tag placement workflows must use the same core placement pipeline.
 
 ### Key Service Classes
+- **TagLayoutService** (`Services/TagLayoutService.cs`): The core placement pipeline, shared by Tag all, Tag selected, Active Selection and Retag
+  - `PlaceNew()`: Creates and places a tag in its own SubTransaction
+  - `Compute()` / `Apply()`: Work out and apply type, position, rotation and leader; `Reset()` prepares an existing tag for `Apply()`
+  - Takes its input from `TagLayoutSettings`
+- **TagTarget** (`Services/TagTarget.cs`): An element in the host or in a link, in host coordinates; `Key` identifies it across links
+- **DirectionTagTypeResolver** / **DirectionWords**: Match direction tag types by whole words in English and Estonian
 - **TagCollisionDetector** (`Services/TagCollisionDetector.cs`): Collision detection with spatial indexing
   - `SpatialIndex2D`: Uniform grid for broad-phase filtering in view-plane coordinates
-  - `CollectObstaclesExcludingTags()`: Exclude specific tags from obstacle collection
-  - `FindValidPosition()`: Radial search with collision avoidance
-  - `SelectLeastOverlapCandidate()`: Deterministic fallback when no collision-free position exists
+  - `CollectObstacles()`: Tags and obstacle categories (by `BuiltInCategory`) in the host and in links; can leave out specific tags
+  - `FindValidPosition()`: Intended position, then further out on the same side, then radial search, then least overlap
   - `GetPerformanceDiagnostics()`: Performance logging for optimization verification
 - **TagTypeOrientationResolver** (`Services/TagTypeOrientationResolver.cs`): Separates tag type selection from orientation
   - `ResolveTagType()`: Determines tag type based on direction override
   - `ResolveOrientation()`: Calculates rotation angle independently
   - `ResolveOffsetDirection()`: Determines placement offset vector
 - **TagAdjustmentService** (`Services/TagAdjustmentService.cs`): Retag/Normalize workflow logic
-  - Creates collision detector per tag to prevent self-collision
+  - Uses one collision detector per run; the tags to adjust are left out until they are placed
   - Uses `IsSignificantChange()` to filter out unnecessary updates
 
 ## Development & Testing Environment

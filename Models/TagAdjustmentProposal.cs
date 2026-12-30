@@ -1,48 +1,66 @@
 using Autodesk.Revit.DB;
+using SmartTags.Services;
+using System;
+using System.Collections.Generic;
 
 namespace SmartTags.Models
 {
+    /// <summary>What placing an existing tag again did to it.</summary>
     public class TagAdjustmentProposal
     {
-        public ElementId TagId { get; set; }
-        public ElementId ReferencedElementId { get; set; }
-        public TagStateSnapshot OldState { get; set; }
-        public TagStateSnapshot NewState { get; set; }
-        public string Reason { get; set; }
+        public TagStateSnapshot OldState { get; }
+        public TagStateSnapshot NewState { get; }
 
-        public TagAdjustmentProposal(
-            ElementId tagId,
-            ElementId referencedElementId,
-            TagStateSnapshot oldState,
-            TagStateSnapshot newState,
-            string reason = null)
+        /// <summary>False when no free position was found.</summary>
+        public bool CollisionFree { get; }
+
+        /// <summary>The room the tag takes up at its new place; null without collision avoidance.</summary>
+        public TagCollisionDetector.ObstacleBounds Bounds { get; }
+
+        public TagAdjustmentProposal(TagStateSnapshot oldState, TagStateSnapshot newState, TagLayoutResult result)
         {
-            TagId = tagId;
-            ReferencedElementId = referencedElementId;
             OldState = oldState;
             NewState = newState;
-            Reason = reason ?? string.Empty;
+            CollisionFree = result.CollisionFree;
+            Bounds = result.Bounds;
         }
 
-        public bool IsSignificantChange(double toleranceFeet = 0.00164)
+        public bool IsSignificantChange(XYZ viewDirection)
         {
-            if (OldState == null || NewState == null)
+            return DescribeChanges(viewDirection).Length > 0;
+        }
+
+        /// <summary>What changed, for example "position, tag type"; empty when nothing did.</summary>
+        /// <param name="viewDirection">Movement towards or away from the viewer does not show and does not count.</param>
+        public string DescribeChanges(XYZ viewDirection, double toleranceFeet = 0.00164)
+        {
+            var changes = new List<string>();
+
+            var movement = NewState.TagHeadPosition - OldState.TagHeadPosition;
+            var inViewPlane = movement - viewDirection.Multiply(movement.DotProduct(viewDirection));
+            if (inViewPlane.GetLength() > toleranceFeet)
             {
-                return false;
+                changes.Add("position");
             }
 
-            var positionDelta = (NewState.TagHeadPosition - OldState.TagHeadPosition).GetLength();
-            if (positionDelta > toleranceFeet)
+            if (OldState.TagTypeId != NewState.TagTypeId)
             {
-                return true;
+                changes.Add("tag type");
             }
 
-            if (OldState.HasLeader != NewState.HasLeader)
+            if (OldState.HasLeader != NewState.HasLeader || OldState.LeaderEndCondition != NewState.LeaderEndCondition)
             {
-                return true;
+                changes.Add("leader");
             }
 
-            return false;
+            // A full turn looks the same
+            var turned = Math.Abs(Math.IEEERemainder(NewState.RotationAngle - OldState.RotationAngle, 2.0 * Math.PI)) > 0.001;
+            if (OldState.Orientation != NewState.Orientation || turned)
+            {
+                changes.Add("rotation");
+            }
+
+            return string.Join(", ", changes);
         }
     }
 }

@@ -3,28 +3,45 @@ using Autodesk.Revit.UI.Selection;
 
 namespace SmartTags.Services
 {
+    /// <summary>
+    /// Allows elements of one category. With links included, pick with <see cref="ObjectType.PointOnElement"/>: Revit
+    /// then offers the link as the element and the element in it through the reference.
+    /// </summary>
     public class CategorySelectionFilter : ISelectionFilter
     {
         private readonly ElementId _categoryId;
+        private readonly Document _linkHostDocument;
 
-        public CategorySelectionFilter(ElementId categoryId)
+        /// <param name="linkHostDocument">The document that holds the links, or null to allow host elements only.</param>
+        public CategorySelectionFilter(ElementId categoryId, Document linkHostDocument = null)
         {
             _categoryId = categoryId;
+            _linkHostDocument = linkHostDocument;
         }
 
         public bool AllowElement(Element elem)
         {
-            if (elem == null || elem.Category == null)
+            if (_linkHostDocument != null && elem is RevitLinkInstance)
             {
-                return false;
+                return true;
             }
 
-            return elem.Category.Id == _categoryId;
+            return IsInCategory(elem);
         }
 
         public bool AllowReference(Reference reference, XYZ position)
         {
-            return false;
+            if (_linkHostDocument == null)
+            {
+                return false;
+            }
+
+            return IsInCategory(TagTarget.FromReference(_linkHostDocument, reference)?.Element);
+        }
+
+        private bool IsInCategory(Element element)
+        {
+            return element?.Category != null && element.Category.Id == _categoryId;
         }
     }
 }

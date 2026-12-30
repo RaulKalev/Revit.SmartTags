@@ -7,423 +7,107 @@ namespace SmartTags.ExternalEvents
 {
     public class ActiveSelectionTagHandler : IExternalEventHandler
     {
-        public ElementId ElementToTag { get; set; }
-        public ElementId CategoryId { get; set; }
-        public ElementId TagTypeId { get; set; }
-        public ElementId TagCategoryId { get; set; }
-        public DirectionTagTypeResolver DirectionResolver { get; set; }
-        public bool HasLeader { get; set; }
-        public double AttachedLength { get; set; }
-        public double FreeLength { get; set; }
-        public TagOrientation Orientation { get; set; }
-        public double Angle { get; set; }
-        public PlacementDirection Direction { get; set; }
-        public bool DetectElementRotation { get; set; }
-        public AnchorPoint AnchorPoint { get; set; } = AnchorPoint.Center;
-        public bool EnableCollisionDetection { get; set; }
-        public double CollisionGapMillimeters { get; set; }
-        public double MinimumOffsetMillimeters { get; set; }
+        /// <summary>The clicked element (see <see cref="TagTarget.Key"/>).</summary>
+        public (ElementId LinkId, ElementId ElementId) ElementToTag { get; set; }
+        public TagLayoutSettings Settings { get; set; }
         public bool SkipIfAlreadyTagged { get; set; }
-        public LeaderEndCondition LeaderEndCondition { get; set; } = LeaderEndCondition.Attached;
 
-        public bool Success { get; private set; }
-        public string Message { get; private set; }
+        /// <summary>
+        /// Receives a message when a click did not give the expected tag. A normal success shows in the view and is not
+        /// reported.
+        /// </summary>
+        public Action<string, bool> OnStatusMessage { get; set; }
 
         public void Execute(UIApplication app)
         {
-            Success = false;
-            Message = string.Empty;
+            string problem;
+            try
+            {
+                problem = TagElement(app);
+            }
+            catch (Exception ex)
+            {
+                problem = $"Error: {ex.Message}";
+            }
 
+            if (problem != null)
+            {
+                OnStatusMessage?.Invoke(problem, true);
+            }
+        }
+
+        /// <summary>Tags the clicked element. Returns what went wrong, or null.</summary>
+        private string TagElement(UIApplication app)
+        {
             var uiDoc = app.ActiveUIDocument;
             if (uiDoc == null)
             {
-                Message = "No active document.";
-                return;
+                return "No active document.";
             }
 
             var doc = uiDoc.Document;
             var view = doc.ActiveView;
             if (view == null)
             {
-                Message = "No active view.";
-                return;
+                return "No active view.";
             }
 
-            if (ElementToTag == null || ElementToTag == ElementId.InvalidElementId)
+            var target = TagTarget.FromKey(doc, ElementToTag);
+            if (target == null || Settings == null)
             {
-                Message = "Invalid element.";
-                return;
+                return "Element not found.";
             }
 
-            var element = doc.GetElement(ElementToTag);
-            if (element == null)
+            if (SkipIfAlreadyTagged &&
+                TagExistenceChecker.GetTaggedKeysInView(doc, view, Settings.TagCategoryId).Contains(target.Key))
             {
-                Message = "Element not found.";
-                return;
+                return "Element already tagged (skipped).";
             }
 
-            if (SkipIfAlreadyTagged)
-            {
-                if (TagExistenceChecker.IsElementTaggedInView(doc, view, ElementToTag, TagCategoryId))
-                {
-                    Message = "Element already tagged (skipped).";
-                    Success = true;
-                    return;
-                }
-            }
-
-            // Resolve tag type based on direction override settings
-            ElementId resolvedTagTypeId = TagTypeOrientationResolver.ResolveTagType(
-                TagTypeId,
-                DirectionResolver,
-                Direction
-            );
-            bool usingDirectionOverride = resolvedTagTypeId != TagTypeId;
-
-            var tagSymbol = doc.GetElement(resolvedTagTypeId) as FamilySymbol;
+            var tagTypeId = Settings.ResolveTagType();
+            var tagSymbol = doc.GetElement(tagTypeId) as FamilySymbol;
 
             using (var transaction = new Transaction(doc, "SmartTags: Active Selection"))
             {
                 transaction.Start();
 
-                try
+                if (tagSymbol != null && !tagSymbol.IsActive)
                 {
-                    if (tagSymbol != null && !tagSymbol.IsActive)
-                    {
-                        tagSymbol.Activate();
-                        doc.Regenerate();
-                    }
-
-                    if (!AnchorPointService.TryGetAnchorPoint(element, view, AnchorPoint, out var anchor))
-                    {
-                        Message = "Could not determine anchor point.";
-                        return;
-                    }
-
-                    var directionVector = GetDirectionVector(view, Direction);
-                    var scaleFactor = Math.Max(1, view.Scale);
-                    var attachedLength = AttachedLength * scaleFactor;
-                    var freeLength = FreeLength * scaleFactor;
-
-                    // Resolve offset direction (where tag will be placed)
-                    var offsetDirection = TagTypeOrientationResolver.ResolveOffsetDirection(
-                        directionVector,
-                        view,
-                        DetectElementRotation,
-                        usingDirectionOverride,
-                        element,
-                        Angle
-                    );
-                    var head = anchor;
-                    var leaderOffset = Math.Max(0, attachedLength + freeLength);
-
-                    // Calculate safe minimum distance based on element size
-                    var elementBounds = element.get_BoundingBox(view);
-                    var elementRadius = 0.5; // Default 0.5 feet if no bounds
-                    if (elementBounds != null)
-                    {
-                        var size = (elementBounds.Max - elementBounds.Min).GetLength();
-                        elementRadius = size / 2.0;
-                    }
-                    var safeMinimumOffset = Math.Max(elementRadius + 0.5, MinimumOffsetMillimeters / 304.8);
-
-                    // Use leader offset for placement regardless of HasLeader state
-                    // HasLeader only controls whether the visual leader line is shown
-                    if (leaderOffset > 0)
-                    {
-                        head = anchor + offsetDirection.Multiply(leaderOffset);
-                    }
-                    else
-                    {
-                        // No leader length specified - use safe minimum offset
-                        head = anchor + offsetDirection.Multiply(safeMinimumOffset);
-                    }
-
-                    TagCollisionDetector collisionDetector = null;
-                    if (EnableCollisionDetection)
-                    {
-                        collisionDetector = new TagCollisionDetector(view, CollisionGapMillimeters);
-                        collisionDetector.CollectObstacles(doc, element.Id);
-
-                        bool foundValidPosition;
-                        head = collisionDetector.FindValidPosition(anchor, head, out foundValidPosition);
-                    }
-
-                    var reference = new Reference(element);
-                    bool shouldDisableLeaderAfterCreation = !HasLeader;
-                    bool createWithLeader = HasLeader || shouldDisableLeaderAfterCreation;
-
-                    var tag = CreateTag(doc, view, reference, head, Orientation, createWithLeader);
-                    if (tag == null)
-                    {
-                        Message = "Failed to create tag.";
-                        return;
-                    }
-
-                    try
-                    {
-                        tag.TagHeadPosition = head;
-
-                        // Set leader end condition if tag has a leader (before disabling it)
-                        if (HasLeader)
-                        {
-                            tag.LeaderEndCondition = LeaderEndCondition;
-                        }
-                    }
-                    catch
-                    {
-                    }
-
-                    if (resolvedTagTypeId != ElementId.InvalidElementId && tag.GetTypeId() != resolvedTagTypeId)
-                    {
-                        try
-                        {
-                            tag.ChangeTypeId(resolvedTagTypeId);
-                        }
-                        catch
-                        {
-                        }
-                    }
-
-                    // Resolve tag orientation (rotation angle)
-                    double rotationAngle = TagTypeOrientationResolver.ResolveOrientation(
-                        Angle,
-                        DetectElementRotation,
-                        usingDirectionOverride,
-                        element,
-                        view,
-                        offsetDirection
-                    );
-
-                    if (collisionDetector != null && tag != null)
-                    {
-                        doc.Regenerate();
-
-                        if (collisionDetector.HasCollisionWithActualBounds(tag, out var actualBounds))
-                        {
-                            // Enforce safe minimum distance based on element size to prevent tags on host elements
-                            bool foundValidPosition;
-                            var newHead = collisionDetector.FindValidPositionWithActualSize(anchor, head, actualBounds, out foundValidPosition, safeMinimumOffset);
-
-                            if (foundValidPosition && (newHead - head).GetLength() > 1e-6)
-                            {
-                                try
-                                {
-                                    // Skip projection constraint - use collision-free position as-is
-                                    // Projection can force tags back toward obstacles
-
-                                    tag.TagHeadPosition = newHead;
-
-                                    head = newHead;
-                                    doc.Regenerate();
-                                }
-                                catch
-                                {
-                                }
-                            }
-                        }
-
-                        collisionDetector.AddNewTag(tag);
-                    }
-
-                    // Apply rotation once, after all positioning is complete
-                    if (Math.Abs(rotationAngle) > 1e-9)
-                    {
-                        try
-                        {
-                            var viewDirection = view.ViewDirection;
-                            var axis = Line.CreateBound(head, head + viewDirection);
-                            ElementTransformUtils.RotateElement(doc, tag.Id, axis, rotationAngle);
-                        }
-                        catch
-                        {
-                        }
-                    }
-
-                    // Disable leader AFTER all positioning/rotation complete to prevent Revit from resetting position
-                    if (shouldDisableLeaderAfterCreation)
-                    {
-                        try
-                        {
-                            tag.HasLeader = false;
-                        }
-                        catch
-                        {
-                        }
-                    }
-
-                    SmartTagMarkerStorage.SetManagedTag(tag, element.Id);
-
-                    transaction.Commit();
-                    Success = true;
-                    Message = "Tag created.";
+                    tagSymbol.Activate();
+                    doc.Regenerate();
                 }
-                catch (Exception ex)
+
+                TagCollisionDetector collisionDetector = null;
+                if (Settings.EnableCollisionDetection)
                 {
-                    if (transaction.HasStarted())
-                    {
-                        transaction.RollBack();
-                    }
-                    Message = $"Error: {ex.Message}";
+                    collisionDetector = new TagCollisionDetector(view, Settings.CollisionGapMillimeters);
+                    collisionDetector.CollectObstacles(doc);
                 }
+
+                var result = TagLayoutService.PlaceNew(doc, view, target, Settings, tagTypeId, collisionDetector, out var error);
+                if (result == null)
+                {
+                    transaction.RollBack();
+                    return $"The element could not be tagged: {error ?? "Revit refused the tag."}";
+                }
+
+                if (transaction.Commit() != TransactionStatus.Committed)
+                {
+                    return "Revit did not accept the tag. Nothing was changed.";
+                }
+
+                if (!result.TypeApplied)
+                {
+                    return "The tag kept Revit's default type because the chosen type does not fit the element.";
+                }
+
+                return result.CollisionFree ? null : "The tag could not avoid collisions.";
             }
         }
 
         public string GetName()
         {
             return "SmartTags Active Selection Tag";
-        }
-
-        private static IndependentTag CreateTag(Document doc, View view, Reference reference, XYZ head, TagOrientation orientation, bool hasLeader)
-        {
-            try
-            {
-                return IndependentTag.Create(doc, view.Id, reference, hasLeader, TagMode.TM_ADDBY_CATEGORY, orientation, head);
-            }
-            catch
-            {
-                if (orientation != TagOrientation.Horizontal)
-                {
-                    try
-                    {
-                        return IndependentTag.Create(doc, view.Id, reference, hasLeader, TagMode.TM_ADDBY_CATEGORY, TagOrientation.Horizontal, head);
-                    }
-                    catch
-                    {
-                    }
-                }
-            }
-
-            return null;
-        }
-
-        private static XYZ RotateVectorAroundAxis(XYZ vector, XYZ axis, double angle)
-        {
-            if (vector == null)
-            {
-                return null;
-            }
-
-            if (axis == null || axis.GetLength() < 1e-9 || Math.Abs(angle) < 1e-9)
-            {
-                return vector;
-            }
-
-            var rotation = Transform.CreateRotationAtPoint(axis.Normalize(), angle, XYZ.Zero);
-            return rotation.OfVector(vector);
-        }
-
-        private static bool TryGetElementRotationAngle(Element element, View view, out double angle)
-        {
-            angle = 0;
-            if (element == null || view == null)
-            {
-                return false;
-            }
-
-            XYZ direction = null;
-
-            if (element is FamilyInstance familyInstance)
-            {
-                direction = familyInstance.HandOrientation;
-                if (direction == null || direction.GetLength() < 1e-6)
-                {
-                    direction = familyInstance.FacingOrientation;
-                }
-            }
-
-            if (direction == null && element.Location is LocationCurve curve)
-            {
-                var elementCurve = curve.Curve;
-                if (elementCurve != null)
-                {
-                    direction = elementCurve.GetEndPoint(1) - elementCurve.GetEndPoint(0);
-                }
-            }
-
-            if (direction == null && element.Location is LocationPoint point)
-            {
-                var axis = view.ViewDirection;
-                if (axis != null && axis.GetLength() > 1e-9)
-                {
-                    var transform = Transform.CreateRotationAtPoint(axis.Normalize(), point.Rotation, XYZ.Zero);
-                    direction = transform.OfVector(view.RightDirection);
-                }
-            }
-
-            if (direction == null || direction.GetLength() < 1e-6)
-            {
-                return false;
-            }
-
-            return TryGetSignedAngleInViewPlane(view, direction, out angle);
-        }
-
-        private static bool TryGetSignedAngleInViewPlane(View view, XYZ direction, out double angle)
-        {
-            angle = 0;
-            if (view == null || direction == null)
-            {
-                return false;
-            }
-
-            var normal = view.ViewDirection;
-            if (normal == null || normal.GetLength() < 1e-9)
-            {
-                return false;
-            }
-
-            var baseDir = view.RightDirection;
-            if (baseDir == null || baseDir.GetLength() < 1e-9)
-            {
-                return false;
-            }
-
-            var directionProj = direction - normal.Multiply(direction.DotProduct(normal));
-            var baseProj = baseDir - normal.Multiply(baseDir.DotProduct(normal));
-
-            if (directionProj.GetLength() < 1e-6 || baseProj.GetLength() < 1e-6)
-            {
-                return false;
-            }
-
-            directionProj = directionProj.Normalize();
-            baseProj = baseProj.Normalize();
-
-            var unsignedAngle = baseProj.AngleTo(directionProj);
-            var cross = baseProj.CrossProduct(directionProj);
-            var sign = cross.DotProduct(normal) < 0 ? -1.0 : 1.0;
-            angle = unsignedAngle * sign;
-            return true;
-        }
-
-        private static XYZ GetDirectionVector(View view, PlacementDirection direction)
-        {
-            if (view == null)
-            {
-                return XYZ.BasisX;
-            }
-
-            var right = view.RightDirection;
-            var up = view.UpDirection;
-
-            switch (direction)
-            {
-                case PlacementDirection.Up:
-                    return up;
-                case PlacementDirection.Down:
-                    return up.Negate();
-                case PlacementDirection.Left:
-                    return right.Negate();
-                case PlacementDirection.Right:
-                default:
-                    return right;
-            }
-        }
-
-        private static bool TryGetAngleFromDirection(View view, XYZ direction, out double angle)
-        {
-            return TryGetSignedAngleInViewPlane(view, direction, out angle);
         }
     }
 }

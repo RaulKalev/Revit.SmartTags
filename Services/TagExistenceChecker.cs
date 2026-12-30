@@ -6,26 +6,17 @@ namespace SmartTags.Services
 {
     public static class TagExistenceChecker
     {
-        public static bool IsElementTaggedInView(Document doc, View view, ElementId elementId, ElementId tagCategoryId)
-        {
-            if (doc == null || view == null || elementId == null || elementId == ElementId.InvalidElementId)
-            {
-                return false;
-            }
-
-            return GetTaggedElementIdsInView(doc, view, tagCategoryId).Contains(elementId);
-        }
-
         /// <summary>
-        /// Ids of the host-model elements tagged in the view by tags of the given tag category (any category when
-        /// invalid). Collect once and test many elements, e.g. for Tag All with "Skip tagged".
+        /// Keys (see <see cref="TagTarget.Key"/>) of the host and linked elements tagged in the view by tags of the given
+        /// tag category (any category when invalid). Collect once and test many elements, e.g. for Tag All with
+        /// "Skip tagged".
         /// </summary>
-        public static HashSet<ElementId> GetTaggedElementIdsInView(Document doc, View view, ElementId tagCategoryId)
+        public static HashSet<(ElementId LinkId, ElementId ElementId)> GetTaggedKeysInView(Document doc, View view, ElementId tagCategoryId)
         {
-            var taggedElementIds = new HashSet<ElementId>();
+            var taggedKeys = new HashSet<(ElementId LinkId, ElementId ElementId)>();
             if (doc == null || view == null)
             {
-                return taggedElementIds;
+                return taggedKeys;
             }
 
             try
@@ -47,28 +38,7 @@ namespace SmartTags.Services
                             }
                         }
 
-#if NET8_0_OR_GREATER
-                        var taggedIds = tag.GetTaggedElementIds();
-                        if (taggedIds != null && taggedIds.Count > 0)
-                        {
-                            foreach (var linkElementId in taggedIds)
-                            {
-                                taggedElementIds.Add(linkElementId.HostElementId);
-                            }
-                        }
-#else
-                        var references = tag.GetTaggedReferences();
-                        if (references != null && references.Count > 0)
-                        {
-                            foreach (Reference reference in references)
-                            {
-                                if (reference != null)
-                                {
-                                    taggedElementIds.Add(reference.ElementId);
-                                }
-                            }
-                        }
-#endif
+                        taggedKeys.UnionWith(TagTarget.GetTaggedKeys(tag));
                     }
                     catch
                     {
@@ -80,7 +50,7 @@ namespace SmartTags.Services
             {
             }
 
-            return taggedElementIds;
+            return taggedKeys;
         }
     }
 }

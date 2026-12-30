@@ -20,11 +20,16 @@ namespace SmartTags.ExternalEvents
 
         public int LastPlacedCount { get; private set; }
 
+        /// <summary>Shows the geometry of the first wire instead of placing anything. Applies to the next run only.</summary>
         public bool DiagnosticMode { get; set; }
 
         public void Execute(UIApplication app)
         {
             LastPlacedCount = 0;
+
+            // Raise() returns before this runs, so the mode is switched off here and not by the caller
+            var diagnosticMode = DiagnosticMode;
+            DiagnosticMode = false;
 
             var uiDoc = app.ActiveUIDocument;
             if (uiDoc == null)
@@ -84,7 +89,7 @@ namespace SmartTags.ExternalEvents
 
                     foreach (var wire in wires)
                     {
-                        if (DiagnosticMode)
+                        if (diagnosticMode)
                         {
                             t.RollBack();
                             ShowWireDiagnostic(wire, view);

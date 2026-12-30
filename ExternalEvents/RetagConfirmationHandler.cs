@@ -9,224 +9,143 @@ using System.Windows;
 
 namespace SmartTags.ExternalEvents
 {
-    public class RetagConfirmationHandler : IExternalEventHandler
+    /// <summary>Shows every adjustment in the view and asks whether to keep it.</summary>
+    public class RetagConfirmationHandler : RetagHandlerBase
     {
-        public ICollection<ElementId> TargetElementIds { get; set; }
-        public bool UseSelection { get; set; }
-        public string OperationMode { get; set; }
-        public TagAdjustmentService AdjustmentService { get; set; }
-
-        public RetagResult LastResult { get; private set; }
-
-        public void Execute(UIApplication app)
+        protected override void Adjust(UIDocument uiDoc, View view, List<IndependentTag> tags, RetagResult result)
         {
-            LastResult = new RetagResult
-            {
-                OperationMode = OperationMode
-            };
-
-            var uiDoc = app?.ActiveUIDocument;
-            if (uiDoc == null)
-            {
-                LastResult.ErrorMessage = "No active document.";
-                return;
-            }
-
             var doc = uiDoc.Document;
-            var view = doc.ActiveView;
+            var changingIds = FindTagsThatChange(doc, view, tags, result);
+            var changing = tags.Where(tag => changingIds.Contains(tag.Id)).ToList();
 
-            if (view == null)
+            // Only the tags to ask about move; the others are obstacles for them where they are
+            var collisionDetector = AdjustmentService.CreateCollisionDetector(doc, view, changing);
+            for (int i = 0; i < changing.Count; i++)
             {
-                LastResult.ErrorMessage = "No active view.";
-                return;
-            }
+                var tag = changing[i];
+                var choice = MessageBoxResult.No;
 
-            if (AdjustmentService == null)
-            {
-                LastResult.ErrorMessage = "Adjustment service not initialized.";
-                return;
-            }
-
-            List<IndependentTag> tags;
-            if (UseSelection && TargetElementIds != null && TargetElementIds.Count > 0)
-            {
-                tags = TagDiscoveryService.FindTagsReferencingElements(doc, view, TargetElementIds);
-            }
-            else
-            {
-                tags = TagDiscoveryService.FindAllManagedTagsInView(doc, view);
-            }
-
-            LastResult.TotalTagsFound = tags?.Count ?? 0;
-
-            if (tags == null || tags.Count == 0)
-            {
-                LastResult.ErrorMessage = "No managed tags found.";
-                return;
-            }
-
-            var proposals = AdjustmentService.ComputeAdjustments(doc, view, tags);
-
-            if (proposals == null || proposals.Count == 0)
-            {
-                LastResult.ErrorMessage = "No adjustments needed.";
-                return;
-            }
-
-            var acceptedCount = 0;
-            var rejectedCount = 0;
-            var failedCount = 0;
-
-            for (int i = 0; i < proposals.Count; i++)
-            {
-                var proposal = proposals[i];
-
-                using (var transaction = new Transaction(doc, "SmartTags: Apply Adjustment"))
+                // Rolling back the group restores a rejected tag exactly, without a trace in the undo list
+                using (var group = new TransactionGroup(doc, "SmartTags: " + OperationName))
                 {
-                    transaction.Start();
+                    group.Start();
 
-                    try
+                    var proposal = TryAdjust(doc, view, tag, collisionDetector, result);
+                    if (proposal != null)
                     {
-                        var tag = doc.GetElement(proposal.TagId) as IndependentTag;
-                        if (tag == null)
-                        {
-                            failedCount++;
-                            transaction.RollBack();
-                            continue;
-                        }
-
-                        proposal.NewState.ApplyToTag(doc, tag);
-                        transaction.Commit();
+                        FocusOnTag(uiDoc, tag.Id);
+                        choice = ShowConfirmationDialog(
+                            $"Adjustment {i + 1} of {changing.Count}",
+                            $"Keep this adjustment?\n\nChanged: {proposal.DescribeChanges(view.ViewDirection)}");
                     }
-                    catch
+
+                    if (choice == MessageBoxResult.Yes)
                     {
-                        if (transaction.HasStarted())
-                        {
-                            transaction.RollBack();
-                        }
-                        failedCount++;
+                        group.Assimilate();
+                        collisionDetector?.AddNewTag(proposal.Bounds);
+                        result.AdjustedCount++;
+                        result.CollisionCount += proposal.CollisionFree ? 0 : 1;
                         continue;
                     }
+
+                    group.RollBack();
+                    result.RejectedCount += proposal != null ? 1 : 0;
                 }
 
-                FocusOnTag(uiDoc, proposal);
+                if (choice == MessageBoxResult.Cancel)
+                {
+                    return;
+                }
 
-                var userChoice = ShowConfirmationDialog(
-                    $"Adjustment {i + 1} of {proposals.Count}",
-                    $"Keep this adjustment?\n\nReason: {proposal.Reason}");
-
-                if (userChoice == ConfirmationChoice.Accept)
-                {
-                    acceptedCount++;
-                }
-                else if (userChoice == ConfirmationChoice.Reject)
-                {
-                    using (var transaction = new Transaction(doc, "SmartTags: Revert Adjustment"))
-                    {
-                        transaction.Start();
-                        try
-                        {
-                            var tag = doc.GetElement(proposal.TagId) as IndependentTag;
-                            if (tag != null)
-                            {
-                                proposal.OldState.ApplyToTag(doc, tag);
-                            }
-                            transaction.Commit();
-                        }
-                        catch
-                        {
-                            if (transaction.HasStarted())
-                            {
-                                transaction.RollBack();
-                            }
-                        }
-                    }
-                    rejectedCount++;
-                }
-                else
-                {
-                    using (var transaction = new Transaction(doc, "SmartTags: Revert Adjustment"))
-                    {
-                        transaction.Start();
-                        try
-                        {
-                            var tag = doc.GetElement(proposal.TagId) as IndependentTag;
-                            if (tag != null)
-                            {
-                                proposal.OldState.ApplyToTag(doc, tag);
-                            }
-                            transaction.Commit();
-                        }
-                        catch
-                        {
-                            if (transaction.HasStarted())
-                            {
-                                transaction.RollBack();
-                            }
-                        }
-                    }
-                    break;
-                }
+                collisionDetector?.AddNewTag(collisionDetector.GetTagBounds(tag));
             }
-
-            LastResult.AdjustedCount = acceptedCount;
-            LastResult.FailedCount = failedCount + rejectedCount;
-            LastResult.UnchangedCount = LastResult.TotalTagsFound - LastResult.AdjustedCount - LastResult.FailedCount;
         }
 
-        public string GetName()
+        /// <summary>Adjusts a tag in its own transaction; null when it did not change after all or could not be adjusted.</summary>
+        private TagAdjustmentProposal TryAdjust(
+            Document doc, View view, IndependentTag tag, TagCollisionDetector collisionDetector, RetagResult result)
+        {
+            using (var transaction = new Transaction(doc, "SmartTags: Apply Adjustment"))
+            {
+                transaction.Start();
+                try
+                {
+                    var proposal = AdjustmentService.Adjust(doc, view, tag, collisionDetector);
+                    if (transaction.Commit() == TransactionStatus.Committed)
+                    {
+                        return proposal.IsSignificantChange(view.ViewDirection) ? proposal : null;
+                    }
+
+                    result.AddFailure("Revit did not accept the change.");
+                }
+                catch (Exception ex)
+                {
+                    result.AddFailure(ex.Message);
+                }
+
+                return null;
+            }
+        }
+
+        /// <summary>Tries all adjustments and undoes them, so that only tags that really change are asked about.</summary>
+        private HashSet<ElementId> FindTagsThatChange(Document doc, View view, List<IndependentTag> tags, RetagResult result)
+        {
+            var changingIds = new HashSet<ElementId>();
+            using (var trial = new Transaction(doc, "SmartTags: Find Adjustments"))
+            {
+                trial.Start();
+
+                var collisionDetector = AdjustmentService.CreateCollisionDetector(doc, view, tags);
+                foreach (var tag in tags)
+                {
+                    try
+                    {
+                        var proposal = AdjustmentService.Adjust(doc, view, tag, collisionDetector);
+                        collisionDetector?.AddNewTag(proposal.Bounds);
+                        if (proposal.IsSignificantChange(view.ViewDirection))
+                        {
+                            changingIds.Add(tag.Id);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        collisionDetector?.AddNewTag(collisionDetector.GetTagBounds(tag));
+                        result.AddFailure(ex.Message);
+                    }
+                }
+
+                trial.RollBack();
+            }
+
+            return changingIds;
+        }
+
+        public override string GetName()
         {
             return "SmartTags Retag Confirmation";
         }
 
-        private void FocusOnTag(UIDocument uiDoc, TagAdjustmentProposal proposal)
+        private static void FocusOnTag(UIDocument uiDoc, ElementId tagId)
         {
-            if (proposal == null || uiDoc == null)
-            {
-                return;
-            }
-
             try
             {
-                var doc = uiDoc.Document;
-                var tag = doc.GetElement(proposal.TagId);
-
-                if (tag != null)
-                {
-                    uiDoc.Selection.SetElementIds(new List<ElementId> { proposal.TagId });
-                    uiDoc.ShowElements(proposal.TagId);
-                }
+                uiDoc.Selection.SetElementIds(new List<ElementId> { tagId });
+                uiDoc.ShowElements(tagId);
             }
-            catch
+            catch (Autodesk.Revit.Exceptions.ApplicationException)
             {
+                // The question still makes sense without the zoom
             }
         }
 
-        private ConfirmationChoice ShowConfirmationDialog(string title, string message)
+        private static MessageBoxResult ShowConfirmationDialog(string title, string message)
         {
-            var result = MessageBox.Show(
+            return MessageBox.Show(
                 message,
                 title,
                 MessageBoxButton.YesNoCancel,
                 MessageBoxImage.Question,
                 MessageBoxResult.Yes);
-
-            switch (result)
-            {
-                case MessageBoxResult.Yes:
-                    return ConfirmationChoice.Accept;
-                case MessageBoxResult.No:
-                    return ConfirmationChoice.Reject;
-                default:
-                    return ConfirmationChoice.Cancel;
-            }
-        }
-
-        private enum ConfirmationChoice
-        {
-            Accept,
-            Reject,
-            Cancel
         }
     }
 }

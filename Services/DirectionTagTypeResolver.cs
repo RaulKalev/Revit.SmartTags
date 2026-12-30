@@ -52,10 +52,15 @@ namespace SmartTags.Services
             return resolvedId;
         }
 
+        /// <summary>
+        /// Finds the tag type to use for each placement direction among the types of a tag category.
+        /// </summary>
+        /// <param name="baseTagTypeId">The chosen tag type. Its own direction variants come before other types.</param>
         public static DirectionCheckResult CheckDirectionTagTypes(
             Document doc,
             ElementId tagCategoryId,
-            string directionKeyword)
+            string directionKeyword,
+            ElementId baseTagTypeId = null)
         {
             var result = new DirectionCheckResult();
 
@@ -71,83 +76,106 @@ namespace SmartTags.Services
                 return result;
             }
 
-            var tagSymbols = new FilteredElementCollector(doc)
+            var tagTypes = new FilteredElementCollector(doc)
                 .OfClass(typeof(FamilySymbol))
                 .Cast<FamilySymbol>()
                 .Where(symbol => symbol.Category != null && symbol.Category.Id == tagCategoryId)
+                .Select(symbol => new DirectionTagTypeCandidate(symbol.Id, symbol.Family?.Name, symbol.Name))
+                .OrderBy(type => type.FamilyName, StringComparer.CurrentCulture)
+                .ThenBy(type => type.TypeName, StringComparer.CurrentCulture)
                 .ToList();
 
-            result.LeftMatch = FindBestMatch(tagSymbols, directionKeyword, "Left");
-            result.RightMatch = FindBestMatch(tagSymbols, directionKeyword, "Right");
-            result.UpMatch = FindBestMatch(tagSymbols, directionKeyword, "Up");
-            result.DownMatch = FindBestMatch(tagSymbols, directionKeyword, "Down");
-
-            result.Success = true;
-            return result;
+            return MatchDirectionTagTypes(tagTypes, directionKeyword, baseTagTypeId);
         }
 
-        private static TagTypeMatch FindBestMatch(List<FamilySymbol> symbols, string keyword, string direction)
+        /// <summary>
+        /// The chosen type's own variant comes first ("Lock, Left" for "Lock, Right" of the same family), then other
+        /// types of its family, then any type of the category. The keyword narrows the choice by family or type name;
+        /// a keyword that fits no direction type is ignored.
+        /// </summary>
+        public static DirectionCheckResult MatchDirectionTagTypes(
+            IList<DirectionTagTypeCandidate> tagTypes,
+            string keyword,
+            ElementId baseTagTypeId)
+        {
+            var directions = new[] { PlacementDirection.Left, PlacementDirection.Right, PlacementDirection.Up, PlacementDirection.Down };
+            var candidates = tagTypes
+                .Where(type => directions.Any(direction => DirectionWords.Contains(type.TypeName, direction, keyword)))
+                .ToList();
+
+            var baseType = tagTypes.FirstOrDefault(type => type.TypeId == baseTagTypeId);
+            if (baseType != null)
+            {
+                candidates = NarrowIfAny(candidates, type => type.FamilyName == baseType.FamilyName);
+            }
+
+            return new DirectionCheckResult
+            {
+                Success = true,
+                LeftMatch = FindBestMatch(candidates, keyword, PlacementDirection.Left, baseType),
+                RightMatch = FindBestMatch(candidates, keyword, PlacementDirection.Right, baseType),
+                UpMatch = FindBestMatch(candidates, keyword, PlacementDirection.Up, baseType),
+                DownMatch = FindBestMatch(candidates, keyword, PlacementDirection.Down, baseType)
+            };
+        }
+
+        private static List<DirectionTagTypeCandidate> NarrowIfAny(
+            List<DirectionTagTypeCandidate> candidates,
+            Func<DirectionTagTypeCandidate, bool> condition)
+        {
+            var narrowed = candidates.Where(condition).ToList();
+            return narrowed.Count > 0 ? narrowed : candidates;
+        }
+
+        private static TagTypeMatch FindBestMatch(
+            List<DirectionTagTypeCandidate> candidates,
+            string keyword,
+            PlacementDirection direction,
+            DirectionTagTypeCandidate baseType)
         {
             var match = new TagTypeMatch
             {
-                Direction = direction,
+                Direction = direction.ToString(),
                 Found = false
             };
 
-            if (symbols == null || symbols.Count == 0)
-            {
-                return match;
-            }
+            var ownVariant = baseType == null ? null : candidates.FirstOrDefault(type =>
+                type.FamilyName == baseType.FamilyName &&
+                DirectionWords.Contains(type.TypeName, direction, keyword) &&
+                DirectionWords.WithoutDirection(type.TypeName) == DirectionWords.WithoutDirection(baseType.TypeName));
 
-            var candidates = symbols.Where(symbol =>
-            {
-                var typeName = symbol.Name ?? string.Empty;
-                return ContainsDirectionKeyword(typeName, keyword, direction);
-            }).ToList();
+            var bestMatch = ownVariant ?? NarrowIfAny(candidates, type => type.ContainsText(keyword))
+                .FirstOrDefault(type => DirectionWords.Contains(type.TypeName, direction, keyword));
 
-            if (candidates.Count > 0)
+            if (bestMatch != null)
             {
-                var bestMatch = candidates.First();
                 match.Found = true;
-                match.TypeId = bestMatch.Id;
-                match.TypeName = $"{bestMatch.Family?.Name} : {bestMatch.Name}";
+                match.TypeId = bestMatch.TypeId;
+                match.TypeName = $"{bestMatch.FamilyName} : {bestMatch.TypeName}";
             }
 
             return match;
         }
+    }
 
-        private static bool ContainsDirectionKeyword(string typeName, string keyword, string direction)
+    public class DirectionTagTypeCandidate
+    {
+        public DirectionTagTypeCandidate(ElementId typeId, string familyName, string typeName)
         {
-            if (string.IsNullOrWhiteSpace(typeName))
-            {
-                return false;
-            }
+            TypeId = typeId;
+            FamilyName = familyName ?? string.Empty;
+            TypeName = typeName ?? string.Empty;
+        }
 
-            var lowerName = typeName.ToLowerInvariant();
-            var lowerDirection = direction.ToLowerInvariant();
+        public ElementId TypeId { get; }
+        public string FamilyName { get; }
+        public string TypeName { get; }
 
-            if (lowerName.Contains(lowerDirection))
-            {
-                return true;
-            }
-
-            if (!string.IsNullOrWhiteSpace(keyword))
-            {
-                var lowerKeyword = keyword.ToLowerInvariant();
-                var combinedPattern = $"{lowerKeyword}{lowerDirection}";
-                if (lowerName.Contains(combinedPattern))
-                {
-                    return true;
-                }
-
-                var spacedPattern = $"{lowerKeyword} {lowerDirection}";
-                if (lowerName.ToLowerInvariant().Replace("-", " ").Replace("_", " ").Contains(spacedPattern))
-                {
-                    return true;
-                }
-            }
-
-            return false;
+        public bool ContainsText(string text)
+        {
+            var trimmed = text?.Trim() ?? string.Empty;
+            return FamilyName.IndexOf(trimmed, StringComparison.CurrentCultureIgnoreCase) >= 0 ||
+                   TypeName.IndexOf(trimmed, StringComparison.CurrentCultureIgnoreCase) >= 0;
         }
     }
 
