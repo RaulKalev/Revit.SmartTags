@@ -131,6 +131,8 @@ namespace SmartTags.UI
             _refreshTagOptionsExternalEvent = ExternalEvent.Create(new RefreshTagOptionsHandler { OnRefresh = RefreshTagOptions });
             Activated += (s, e) => _refreshTagOptionsExternalEvent.Raise();
 
+            InitializeLearning();
+
             LoadThemeState();
             LoadLeaderSettings();
             LoadPlacementDirection();
@@ -683,6 +685,12 @@ namespace SmartTags.UI
 
         private void TagAllButton_Click(object sender, RoutedEventArgs e)
         {
+            if (IsLearning)
+            {
+                TagAllLearned();
+                return;
+            }
+
             if (!CheckTagOptionsCurrent()) return;
 
             var categoryOption = CategoryComboBox?.SelectedItem as TagCategoryOption;
@@ -705,6 +713,12 @@ namespace SmartTags.UI
 
         private void TagSelectedButton_Click(object sender, RoutedEventArgs e)
         {
+            if (IsLearning)
+            {
+                TagSelectedLearned();
+                return;
+            }
+
             if (!CheckTagOptionsCurrent()) return;
 
             var categoryOption = CategoryComboBox?.SelectedItem as TagCategoryOption;
@@ -2335,7 +2349,7 @@ namespace SmartTags.UI
             }
 
             var categoryOption = CategoryComboBox?.SelectedItem as TagCategoryOption;
-            if (IsTreatedAsDetailLine(categoryOption))
+            if (!IsLearning && IsTreatedAsDetailLine(categoryOption))
             {
                 if (_isDetailLineSelectionActive || _isActiveSelectionModeActive)
                 {
@@ -2364,7 +2378,7 @@ namespace SmartTags.UI
                 return;
             }
 
-            if (!CheckTagOptionsCurrent() || !ValidateTagSettings())
+            if (IsLearning ? !CheckLearnedCurrent() : !CheckTagOptionsCurrent() || !ValidateTagSettings())
             {
                 return;
             }
@@ -2464,6 +2478,12 @@ namespace SmartTags.UI
                             return;
                         }
 
+                        if (IsLearning)
+                        {
+                            shouldContinue = PickAndTagLearned(uiDoc);
+                            return;
+                        }
+
                         categoryOption = CategoryComboBox?.SelectedItem as TagCategoryOption;
                         if (categoryOption == null || categoryOption.ElementCategoryId == ElementId.InvalidElementId)
                         {
@@ -2521,7 +2541,7 @@ namespace SmartTags.UI
 
                     System.Threading.Thread.Sleep(300);
 
-                    while (_activeSelectionExternalEvent.IsPending)
+                    while (_activeSelectionExternalEvent.IsPending || _learnedPlacementExternalEvent.IsPending)
                     {
                         System.Threading.Thread.Sleep(50);
                     }

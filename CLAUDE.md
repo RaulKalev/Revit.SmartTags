@@ -25,6 +25,7 @@ SmartTags is a Revit add-in that assists with intelligent tag placement and conf
 - **Retag/Normalize Workflow**: Batch update existing tags with user confirmation option
   - Excludes the tags being adjusted from the obstacles; each one counts again from its new place
 - **Direction Parameter Auto-Loading**: Automatic detection and application of direction-based tag types
+- **Learn From Existing Tags**: Tags elements like the examples in the project, without settings
 - **Skip Already Tagged**: Option to avoid duplicate tags in Active Selection mode
 - **Separated Tag Type & Orientation Logic**: Clear separation between tag type selection and rotation/orientation
 
@@ -66,6 +67,11 @@ SmartTags is a Revit add-in that assists with intelligent tag placement and conf
   - `PlaceNew()`: Creates and places a tag in its own SubTransaction
   - `Compute()` / `Apply()`: Work out and apply type, position, rotation and leader; `Reset()` prepares an existing tag for `Apply()`
   - Takes its input from `TagLayoutSettings`
+- **Learning from existing tags** (window mode in `UI/TagPlacementWindow.Learning.cs`)
+  - `TagExampleCollector` / `ElementPoseReader`: Read every tagged element as a `TagExample` (offsets on paper, in view directions)
+  - `TagPattern`: Picks the rule that predicts the examples best (view or element directions, by pose, Yes/No parameter). No Revit API calls, so it can be tested outside Revit
+  - `LearnedTagModel` / `LearnedTagCache`: Patterns per element type, from the most similar views; read again when a tag or the view changed
+  - `LearnedTagService`: Chooses a free learned place and creates the tags through `TagLayoutService.PlaceNew()` with a fixed `TagLayout`
 - **TagTarget** (`Services/TagTarget.cs`): An element in the host or in a link, in host coordinates; `Key` identifies it across links
 - **VisibleGeometryService** (`Services/VisibleGeometryService.cs`): Box of what the view really draws of an element; Revit's own box also holds invisible parts of a family
 - **TagFrameService** (`Services/TagFrameService.cs`): Size of a tag's visible frame, read once from the tag family. `Load()` must run before the transaction starts
@@ -319,6 +325,12 @@ dotnet build SmartTags.sln
    - Use "Retag Selected" or "Normalize View"
    - Test both automatic and user confirmation modes
    - Verify tags update correctly
+
+5. **Learn From Existing Tags**
+   - Open a view whose template has tagged views on another floor, turn the switch on
+   - Check the ticked types and their tag types, press "Tag all", compare with the tagged floor
+   - Tag one element of a listed "No example yet" type by hand, return to the window, tag the rest
+   - Switch views with the window open, verify the list follows
 
 ### Framework-Specific Testing
 - Test both net48 (Revit 2024) and net8.0-windows (Revit 2026)
