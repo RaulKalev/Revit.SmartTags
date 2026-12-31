@@ -56,6 +56,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
@@ -111,8 +112,24 @@
                 Text="Smart Tags" />
         </DockPanel>
 
+        <!--  ============ Learn from existing tags: replaces the preset and the settings while it is on ============  -->
+        <CheckBox
+            x:Name="LearnFromTagsSwitch"
+            Grid.Row="1"
+            Height="{StaticResource Size.Control}"
+            Margin="16,2,16,10"
+            Checked="LearnFromTags_Changed"
+            Content="Learn from existing tags"
+            IsChecked="False"
+            Style="{StaticResource Input.Switch}"
+            ToolTip="Tag each element the way elements of the same type are tagged already: same tag type, side, distance and leader. No settings needed."
+            Unchecked="LearnFromTags_Changed" />
+
         <!--  ============ Preset ============  -->
-        <Grid Grid.Row="1" Margin="16,2,16,12">
+        <Grid
+            x:Name="PresetRow"
+            Grid.Row="2"
+            Margin="16,2,16,12">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
@@ -178,9 +195,57 @@
             </StackPanel>
         </Grid>
 
+        <!--  ============ What was learned from the existing tags ============  -->
+        <ScrollViewer
+            x:Name="LearnedView"
+            Grid.Row="3"
+            MinHeight="120"
+            Focusable="False"
+            HorizontalScrollBarVisibility="Disabled"
+            VerticalScrollBarVisibility="Auto"
+            Visibility="Collapsed">
+            <StackPanel Margin="16,0,16,12">
+                <TextBlock
+                    x:Name="LearnedEmptyText"
+                    Style="{StaticResource Type.Secondary}"
+                    Text="Reading the tags of this project..." />
+                <Border
+                    x:Name="LearnedTypesCard"
+                    Style="{StaticResource InsetCard}"
+                    Visibility="Collapsed">
+                    <ItemsControl
+                        AutomationProperties.Name="Elements in this view"
+                        Focusable="False"
+                        ItemsSource="{Binding LearnedTypes}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <CheckBox
+                                    Margin="0,5"
+                                    AutomationProperties.Name="{Binding Name}"
+                                    IsChecked="{Binding IsChosen}"
+                                    Style="{StaticResource Input.Check}"
+                                    ToolTip="{Binding Details}">
+                                    <StackPanel>
+                                        <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Style="{StaticResource Type.Caption}" Text="{Binding Summary}" />
+                                    </StackPanel>
+                                </CheckBox>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </Border>
+                <TextBlock
+                    x:Name="LearnedMissingText"
+                    Margin="0,10,0,0"
+                    Style="{StaticResource Type.Secondary}"
+                    Visibility="Collapsed" />
+            </StackPanel>
+        </ScrollViewer>
+
         <!--  ============ Sections ============  -->
         <ScrollViewer
-            Grid.Row="2"
+            x:Name="SettingsView"
+            Grid.Row="3"
             Focusable="False"
             HorizontalScrollBarVisibility="Disabled"
             PreviewMouseDown="Background_PreviewMouseDown"
@@ -935,7 +1000,7 @@
         <!--  ============ Feedback line: result of the last action (glyph + text) ============  -->
         <DockPanel
             x:Name="StatusLine"
-            Grid.Row="3"
+            Grid.Row="4"
             Margin="18,2,18,8"
             AutomationProperties.LiveSetting="Polite"
             AutomationProperties.Name="Status"
@@ -958,7 +1023,7 @@
 
         <!--  ============ Action bar (toolbar material) ============  -->
         <Border
-            Grid.Row="4"
+            Grid.Row="5"
             Padding="16,10,16,12"
             Background="{DynamicResource Toolbar.Material}"
             BorderBrush="{DynamicResource Separator}"
@@ -969,7 +1034,7 @@
                     Content="Skip tagged"
                     IsChecked="True"
                     Style="{StaticResource Input.Check}"
-                    ToolTip="Leave out elements that already have a tag of this category in the view (Select, Tag all and Tag selected)" />
+                    ToolTip="Leave out elements that already have a tag of this category in the view (Select, Tag all and Tag selected). With Learn from existing tags any tag counts." />
                 <StackPanel
                     HorizontalAlignment="Right"
                     DockPanel.Dock="Right"
@@ -988,7 +1053,7 @@
                         Click="TagAllButton_Click"
                         Content="Tag all"
                         Style="{StaticResource Button.Secondary}"
-                        ToolTip="Tag every element of the category in the active view" />
+                        ToolTip="Tag every element of the category in the active view. With Learn from existing tags: every element of the ticked kinds." />
                     <Button
                         MinWidth="96"
                         Click="TagSelectedButton_Click"
@@ -1002,7 +1067,7 @@
         <!--  ============ Sheet (in-window, replaces modal message boxes and dialogs) ============  -->
         <Grid
             x:Name="SheetHost"
-            Grid.RowSpan="5"
+            Grid.RowSpan="6"
             Visibility="Collapsed">
             <Border Background="{DynamicResource Scrim}" MouseLeftButtonDown="Scrim_MouseDown" />
             <Border

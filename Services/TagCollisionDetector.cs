@@ -113,6 +113,7 @@ namespace SmartTags.Services
                     boxes[0].MeasureVisible = () => GetBounds(target, true).FirstOrDefault();
                 }
 
+                boxes.ForEach(box => box.Owner = target.Key);
                 boxes.ForEach(AddObstacle);
             }
         }
@@ -163,7 +164,7 @@ namespace SmartTags.Services
             var distance = Math.Sqrt(offsetX * offsetX + offsetY * offsetY);
 
             var minRadius = Math.Max(distance, 0.5);
-            var maxRadius = Math.Max(5.0, minRadius * 3.0);
+            var maxRadius = GetSearchRadius(distance);
             var radiusStep = Math.Max(0.1, _view.Scale / 300.0); // about 1 mm on paper
 
             var search = new PositionSearch(
@@ -263,6 +264,33 @@ namespace SmartTags.Services
             {
                 return intendedHead + right.Multiply(x - offsetX) + up.Multiply(y - offsetY);
             }
+        }
+
+        private static double GetSearchRadius(double distance)
+        {
+            return Math.Max(5.0, Math.Max(distance, 0.5) * 3.0);
+        }
+
+        /// <summary>True when a tag with its head at this place covers nothing.</summary>
+        /// <param name="tagBox">The tag's box relative to its head, in view-plane coordinates.</param>
+        /// <param name="mayTouchHost">True leaves the tagged element itself out.</param>
+        public bool IsFree(XYZ anchor, XYZ head, ObstacleBounds tagBox, TagTarget host, bool mayTouchHost)
+        {
+            var anchorX = anchor.DotProduct(_view.RightDirection);
+            var anchorY = anchor.DotProduct(_view.UpDirection);
+            var offsetX = head.DotProduct(_view.RightDirection) - anchorX;
+            var offsetY = head.DotProduct(_view.UpDirection) - anchorY;
+            var search = new PositionSearch(
+                this,
+                tagBox.Offset(anchorX, anchorY),
+                anchorX,
+                anchorY,
+                mayTouchHost ? new List<ObstacleBounds>() : GetBounds(host, true),
+                2.0 * GetSearchRadius(Math.Sqrt(offsetX * offsetX + offsetY * offsetY)))
+            {
+                IgnoredOwner = mayTouchHost ? host.Key : ((ElementId, ElementId)?)null
+            };
+            return search.IsFree(offsetX, offsetY);
         }
 
         /// <summary>
@@ -437,6 +465,9 @@ namespace SmartTags.Services
                 _host = host.Where(bounds => !IsSurroundingArea(bounds)).ToList();
             }
 
+            /// <summary>Obstacles of this element do not count.</summary>
+            public (ElementId LinkId, ElementId ElementId)? IgnoredOwner { get; set; }
+
             public bool IsFree(double x, double y)
             {
                 var box = _boxAtAnchor.Offset(x, y);
@@ -496,6 +527,7 @@ namespace SmartTags.Services
                 _detector._spatialFilteredChecks += obstacles.Count;
 
                 return obstacles
+                    .Where(obstacle => IgnoredOwner == null || !Equals(obstacle.Owner, IgnoredOwner))
                     .Where(obstacle => box.Overlaps(obstacle, _detector._gapInFeet))
                     .Select(obstacle => obstacle.Visible)
                     .Where(obstacle => !IsSurroundingArea(obstacle))
@@ -531,6 +563,9 @@ namespace SmartTags.Services
         public class ObstacleBounds
         {
             private ObstacleBounds _visible;
+
+            /// <summary>The element these bounds belong to (see <see cref="TagTarget.Key"/>); null for tags.</summary>
+            public (ElementId LinkId, ElementId ElementId)? Owner { get; set; }
 
             /// <summary>Measures the visible part of the obstacle; null when these bounds are all there is.</summary>
             public Func<ObstacleBounds> MeasureVisible { get; set; }

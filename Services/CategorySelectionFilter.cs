@@ -1,21 +1,27 @@
 using Autodesk.Revit.DB;
 using Autodesk.Revit.UI.Selection;
+using System;
 
 namespace SmartTags.Services
 {
     /// <summary>
-    /// Allows elements of one category. With links included, pick with <see cref="ObjectType.PointOnElement"/>: Revit
+    /// Allows elements of one category, or by a condition. With links included, pick with <see cref="ObjectType.PointOnElement"/>: Revit
     /// then offers the link as the element and the element in it through the reference.
     /// </summary>
     public class CategorySelectionFilter : ISelectionFilter
     {
-        private readonly ElementId _categoryId;
+        private readonly Func<Element, bool> _isAllowed;
         private readonly Document _linkHostDocument;
 
         /// <param name="linkHostDocument">The document that holds the links, or null to allow host elements only.</param>
         public CategorySelectionFilter(ElementId categoryId, Document linkHostDocument = null)
+            : this(element => element.Category != null && element.Category.Id == categoryId, linkHostDocument)
         {
-            _categoryId = categoryId;
+        }
+
+        public CategorySelectionFilter(Func<Element, bool> isAllowed, Document linkHostDocument = null)
+        {
+            _isAllowed = isAllowed;
             _linkHostDocument = linkHostDocument;
         }
 
@@ -26,7 +32,7 @@ namespace SmartTags.Services
                 return true;
             }
 
-            return IsInCategory(elem);
+            return IsAllowed(elem);
         }
 
         public bool AllowReference(Reference reference, XYZ position)
@@ -36,12 +42,12 @@ namespace SmartTags.Services
                 return false;
             }
 
-            return IsInCategory(TagTarget.FromReference(_linkHostDocument, reference)?.Element);
+            return IsAllowed(TagTarget.FromReference(_linkHostDocument, reference)?.Element);
         }
 
-        private bool IsInCategory(Element element)
+        private bool IsAllowed(Element element)
         {
-            return element?.Category != null && element.Category.Id == _categoryId;
+            return element != null && _isAllowed(element);
         }
     }
 }

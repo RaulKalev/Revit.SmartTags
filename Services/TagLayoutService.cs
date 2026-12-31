@@ -1,5 +1,6 @@
 using Autodesk.Revit.DB;
 using System;
+using System.Linq;
 
 namespace SmartTags.Services
 {
@@ -22,12 +23,25 @@ namespace SmartTags.Services
             TagCollisionDetector detector,
             out string error)
         {
+            return PlaceNew(doc, view, target, settings, () => Compute(target, view, settings, tagTypeId), detector, out error);
+        }
+
+        /// <summary>Tags an element with a layout worked out by the caller; null from it means no position in this view.</summary>
+        public static TagLayoutResult PlaceNew(
+            Document doc,
+            View view,
+            TagTarget target,
+            TagLayoutSettings settings,
+            Func<TagLayout> getLayout,
+            TagCollisionDetector detector,
+            out string error)
+        {
             using (var placing = new SubTransaction(doc))
             {
                 placing.Start();
                 try
                 {
-                    var layout = Compute(target, view, settings, tagTypeId);
+                    var layout = getLayout();
                     if (layout == null)
                     {
                         error = "The element has no position in this view.";
@@ -109,6 +123,19 @@ namespace SmartTags.Services
         private static IndependentTag Create(Document doc, View view, TagTarget target, TagLayout layout, TagLayoutSettings settings, out string error)
         {
             error = null;
+            if (layout.IsFixed)
+            {
+                try
+                {
+                    // The type is in use on such an element already. It can be a multi-category tag, which TM_ADDBY_CATEGORY
+                    // cannot create.
+                    return IndependentTag.Create(doc, layout.TagTypeId, view.Id, target.CreateReference(), true, settings.Orientation, layout.Head);
+                }
+                catch (Exception)
+                {
+                }
+            }
+
             try
             {
                 return IndependentTag.Create(doc, view.Id, target.CreateReference(), true, TagMode.TM_ADDBY_CATEGORY, settings.Orientation, layout.Head);
@@ -182,7 +209,8 @@ namespace SmartTags.Services
             }
 
             var measurer = detector ?? new TagCollisionDetector(view, 0);
-            var tagBox = detector != null || layout.IsNextToElement ? MeasureTagBox(doc, view, tag, layout, measurer) : null;
+            var tagBox = layout.TagBox ??
+                         (detector != null || layout.IsNextToElement ? MeasureTagBox(doc, view, tag, layout, measurer) : null);
             if (tagBox != null && layout.IsNextToElement)
             {
                 var distance = measurer.GetDistanceToClear(layout.Anchor, layout.Direction, tagBox, target, layout.Clearance);
@@ -195,14 +223,18 @@ namespace SmartTags.Services
 
             if (detector != null && tagBox != null)
             {
-                var freeHead = detector.FindValidPosition(
-                    layout.Anchor, head, tagBox, target, layout.Clearance, layout.MinimumDistance, out var collisionFree);
-                if ((freeHead - head).GetLength() > 1e-6 && TryChange(() => tag.TagHeadPosition = freeHead))
+                if (!layout.IsFixed)
                 {
-                    head = freeHead;
+                    var freeHead = detector.FindValidPosition(
+                        layout.Anchor, head, tagBox, target, layout.Clearance, layout.MinimumDistance, out var collisionFree);
+                    if ((freeHead - head).GetLength() > 1e-6 && TryChange(() => tag.TagHeadPosition = freeHead))
+                    {
+                        head = freeHead;
+                    }
+
+                    result.CollisionFree = collisionFree;
                 }
 
-                result.CollisionFree = collisionFree;
                 result.Bounds = tagBox.Offset(head.DotProduct(view.RightDirection), head.DotProduct(view.UpDirection));
                 if (settings.HasLeader)
                 {
@@ -220,8 +252,68 @@ namespace SmartTags.Services
             {
                 TryChange(() => tag.HasLeader = false);
             }
+            else if ((head - layout.Head).GetLength() < 1e-6)
+            {
+                ShapeLeader(tag, layout);
+            }
 
             return result;
+        }
+
+        private static void ShapeLeader(IndependentTag tag, TagLayout layout)
+        {
+            if (layout.LeaderEnd == null && layout.LeaderElbow == null)
+            {
+                return;
+            }
+
+            var reference = tag.GetTaggedReferences().FirstOrDefault();
+            if (layout.LeaderEnd != null)
+            {
+                TryChange(() => tag.SetLeaderEnd(reference, layout.LeaderEnd));
+            }
+
+            if (layout.LeaderElbow != null)
+            {
+                TryChange(() => tag.SetLeaderElbow(reference, layout.LeaderElbow));
+            }
+        }
+
+        /// <summary>
+        /// The size and the text a tag would have on an element. The tag is only created for measuring and removed again.
+        /// Null, with an error, when Revit refuses it.
+        /// </summary>
+        public static TagMeasurement MeasureNew(
+            Document doc, View view, TagTarget target, TagLayout layout, TagLayoutSettings settings, TagCollisionDetector detector, out string error)
+        {
+            using (var measuring = new SubTransaction(doc))
+            {
+                measuring.Start();
+                TagMeasurement result = null;
+                var tag = Create(doc, view, target, layout, settings, out error);
+                if (tag != null)
+                {
+                    TryChange(() => tag.TagHeadPosition = layout.Head);
+                    TryChange(() => tag.ChangeTypeId(layout.TagTypeId));
+                    result = new TagMeasurement { Box = ReadTagBox(doc, view, tag, layout, detector), HasText = HasText(tag) };
+                }
+
+                measuring.RollBack();
+                return result;
+            }
+        }
+
+        /// <summary>False when the tagged element has no value for the tag: Revit then shows nothing or a question mark.</summary>
+        public static bool HasText(IndependentTag tag)
+        {
+            try
+            {
+                return !string.IsNullOrWhiteSpace((tag.TagText ?? string.Empty).Replace("?", string.Empty));
+            }
+            catch (Exception)
+            {
+                return true; // Not readable for elements in links
+            }
         }
 
         /// <summary>
@@ -234,16 +326,21 @@ namespace SmartTags.Services
             using (var measuring = new SubTransaction(doc))
             {
                 measuring.Start();
-                TryChange(() => tag.HasLeader = false);
-                Rotate(doc, view, tag, tag.TagHeadPosition, layout.RotationAngle);
-                doc.Regenerate();
-
-                var head = tag.TagHeadPosition;
-                var box = detector.GetTagBounds(tag)?.Offset(-head.DotProduct(view.RightDirection), -head.DotProduct(view.UpDirection));
-
+                var box = ReadTagBox(doc, view, tag, layout, detector);
                 measuring.RollBack();
                 return box;
             }
+        }
+
+        private static TagCollisionDetector.ObstacleBounds ReadTagBox(
+            Document doc, View view, IndependentTag tag, TagLayout layout, TagCollisionDetector detector)
+        {
+            TryChange(() => tag.HasLeader = false);
+            Rotate(doc, view, tag, tag.TagHeadPosition, layout.RotationAngle);
+            doc.Regenerate();
+
+            var head = tag.TagHeadPosition;
+            return detector.GetTagBounds(tag)?.Offset(-head.DotProduct(view.RightDirection), -head.DotProduct(view.UpDirection));
         }
 
         private static void Rotate(Document doc, View view, IndependentTag tag, XYZ head, double angle)
@@ -292,6 +389,23 @@ namespace SmartTags.Services
         /// <summary>True when no leader length is set, so that the size of the tag and the element gives the distance.</summary>
         public bool IsNextToElement { get; set; }
         public double RotationAngle { get; set; }
+
+        /// <summary>True when the head stays where it is, because the caller has already checked that place.</summary>
+        public bool IsFixed { get; set; }
+
+        /// <summary>The tag's box relative to its head when the caller has measured it, else null.</summary>
+        public TagCollisionDetector.ObstacleBounds TagBox { get; set; }
+
+        /// <summary>Where the leader bends and ends; null leaves that to Revit.</summary>
+        public XYZ LeaderElbow { get; set; }
+        public XYZ LeaderEnd { get; set; }
+    }
+
+    public class TagMeasurement
+    {
+        /// <summary>The tag's box relative to its head, in view-plane coordinates; null when it could not be measured.</summary>
+        public TagCollisionDetector.ObstacleBounds Box { get; set; }
+        public bool HasText { get; set; }
     }
 
     public class TagLayoutResult
